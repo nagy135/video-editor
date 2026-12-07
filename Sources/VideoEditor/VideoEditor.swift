@@ -6,17 +6,18 @@ import VideoEditorCore
 
 @MainActor
 final class VideoEditor: NSWindowController, NSWindowDelegate {
-    private let model: VideoEditorModel
+    let model: VideoEditorModel
     private let onClose: () -> Void
+    private var loadTask: Task<Void, Never>?
 
     init(url: URL, onClose: @escaping () -> Void) {
         model = VideoEditorModel(url: url)
         self.onClose = onClose
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 760),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "Video Editor — \(url.lastPathComponent)"
-        window.minSize = NSSize(width: 760, height: 650)
+        window.minSize = NSSize(width: 760, height: 420)
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.contentView = NSHostingView(rootView: VideoEditorView(model: model, onFinish: { [weak self] in
@@ -27,7 +28,15 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
         NSApp.setActivationPolicy(.regular)
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
-        Task { await model.load() }
+        loadTask = Task { await model.load() }
+    }
+
+    func addVideos(_ urls: [URL]) {
+        Task { [weak self] in
+            guard let self else { return }
+            await loadTask?.value
+            for url in urls { await model.addTrack(url: url) }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -37,7 +46,78 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
 
 @MainActor
 final class VideoEditorModel: ObservableObject {
+    let id = UUID()
     let url: URL
+    weak var parent: VideoEditorModel?
+    @Published var additionalTracks: [VideoEditorModel] = []
+    @Published var activeTrackID: UUID?
+    @Published var showWaveform = true
+    private var trackSubscriptions: [AnyCancellable] = []
+    @Published var timelineZoom = 1.0
+    @Published var timelineStart = 0.0
+    private var timelinePrepared = false
+    var session: VideoEditorModel { parent ?? self }
+    var tracks: [VideoEditorModel] { [self] + additionalTracks }
+    var activeTrack: VideoEditorModel { tracks.first { $0.id == activeTrackID } ?? self }
+    var timelineDuration: Double { session.tracks.map { $0.edit.duration }.max() ?? edit.duration }
+    var mediaTracks: [VideoTrack] { tracks.map { VideoTrack(url: $0.url, edit: $0.edit) } }
+    var overlaps: [Range<Double>] {
+        let all = session.tracks
+        return VideoTrack.overlaps(for: all.firstIndex { $0 === self } ?? 0, in: session.mediaTracks)
+    }
+
+    func activate() { session.activeTrackID = id }
+
+    func addTrack(url: URL, empty: Bool = false) async {
+        guard !closed, !saving, !loading else { return }
+        pause()
+        let track = VideoEditorModel(url: url)
+        await track.load()
+        guard !closed, !saving else { track.close(); return }
+        guard !track.loading, track.error == nil else { error = track.error; track.close(); return }
+        if empty { track.edit.cuts = [VideoCut(start: 0, end: track.edit.duration)] }
+        track.parent = self
+        additionalTracks.append(track)
+        trackSubscriptions.append(track.objectWillChange.sink { [weak self] in self?.objectWillChange.send() })
+        activeTrackID = track.id
+        changed()
+    }
+
+    func addEmptyTrack() {
+        let source = activeTrack.url
+        Task { await addTrack(url: source, empty: true) }
+    }
+
+    func restoreSegment(from start: Double, to end: Double) {
+        edit.restoreSegment(from: start, to: end)
+        selectSegment(at: (start + end) / 2)
+    }
+
+    private func prepareTimeline(at time: Double, play: Bool) {
+        playbackTask?.cancel()
+        let tracks = mediaTracks
+        playbackTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let media = try await VideoEditorMedia.timeline(tracks: tracks)
+                try Task.checkCancellation()
+                guard !closed else { return }
+                let item = AVPlayerItem(asset: media.composition)
+                item.videoComposition = media.videoComposition
+                item.audioMix = media.audioMix
+                installPlayerItem(item, edit: nil)
+                timelinePrepared = true
+                playing = play
+                player.volume = 1
+                pendingSeek = time
+                chaseSeek()
+            } catch {
+                guard !Task.isCancelled, !closed else { return }
+                pause()
+                self.error = "Could not prepare timeline: \(error.localizedDescription)"
+            }
+        }
+    }
     let player = AVPlayer()
     @Published var edit = VideoEdit(duration: 0)
     @Published var position = 0.0
@@ -143,12 +223,23 @@ final class VideoEditorModel: ObservableObject {
     }
 
     private func finishPlayback() {
+        if !additionalTracks.isEmpty {
+            pause()
+            position = outputDuration
+            additionalTracks.forEach { $0.position = outputDuration }
+            return
+        }
         let end = playbackEdit?.retainedRanges.last?.upperBound ?? edit.end
         pause()
         position = end
     }
 
     private func tick(_ time: Double) {
+        if !additionalTracks.isEmpty, playing, !seeking {
+            position = time
+            additionalTracks.forEach { $0.position = time }
+            return
+        }
         guard playing, !seeking, pendingSeek == nil, let playbackEdit else { return }
         position = playbackEdit.sourceTime(atPlaybackTime: time)
         // The composition plays through joins itself. No seek, item replacement,
@@ -163,11 +254,20 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func playFromStart() {
+        if !additionalTracks.isEmpty { startPlayback(at: 0); return }
         guard let first = edit.retainedRanges.first else { return }
         startPlayback(at: first.lowerBound)
     }
 
     private func startPlayback(at sourceTime: Double) {
+        if !additionalTracks.isEmpty {
+            guard canExport else { return }
+            pause()
+            position = sourceTime >= outputDuration ? 0 : sourceTime
+            playing = true
+            prepareTimeline(at: position, play: true)
+            return
+        }
         guard !loading, !saving, let first = edit.retainedRanges.first else { return }
         pause()
         playing = true
@@ -198,6 +298,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     private func resumePlayback() {
+        if playing, !closed, !additionalTracks.isEmpty { player.playImmediately(atRate: 1); return }
         guard playing, !closed, playbackEdit != nil else { return }
         player.playImmediately(atRate: Float(edit.speed(at: position)))
     }
@@ -211,6 +312,14 @@ final class VideoEditorModel: ObservableObject {
 
     /// Chase the newest drag position, never queue stale seeks behind the mouse.
     func seek(_ time: Double) {
+        if let parent { activate(); parent.seek(time); return }
+        if !additionalTracks.isEmpty {
+            position = min(timelineDuration, max(0, time))
+            additionalTracks.forEach { $0.position = position }
+            if !timelinePrepared { prepareTimeline(at: position, play: playing) }
+            else { pendingSeek = position; chaseSeek() }
+            return
+        }
         // Scrubbing must still show source frames inside removed ranges.
         if !playing, playbackEdit != nil, let sourceItem {
             installPlayerItem(sourceItem, edit: nil)
@@ -238,24 +347,27 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func updateDuration() {
+        if let parent { parent.updateDuration(); return }
         exportSession?.cancelExport()
         exportSession = nil
         if let renderedURL { try? FileManager.default.removeItem(at: renderedURL) }
         renderedURL = nil
         sizeText = "Updating estimate…"
-        outputDuration = edit.outputDuration
+        outputDuration = additionalTracks.isEmpty ? edit.outputDuration : mediaTracks.flatMap(\.placedRanges).map(\.upperBound).max() ?? 0
         objectWillChange.send()
     }
 
     func changed(pausePlayback: Bool = true) {
+        if let parent { parent.changed(); return }
+        timelinePrepared = false
         // A reset or toolbar edit may arrive while a preview is being prepared.
         // Cancel it so an obsolete composition cannot start after the edit.
         if pausePlayback { pause() }
-        player.volume = edit.effectiveAudioVolume
+        player.volume = additionalTracks.isEmpty ? edit.effectiveAudioVolume : 1
         updateDuration()
-        if position < edit.start || position > edit.end { seek(min(edit.end, max(edit.start, position))) }
+        if additionalTracks.isEmpty, position < edit.start || position > edit.end { seek(min(edit.end, max(edit.start, position))) }
         error = nil
-        guard !edit.retainedRanges.isEmpty else {
+        guard tracks.contains(where: { !$0.edit.retainedRanges.isEmpty }) else {
             sizeText = "No video remaining"
             return
         }
@@ -269,16 +381,21 @@ final class VideoEditorModel: ObservableObject {
         }
     }
 
-    var canExport: Bool { !closed && !loading && !saving && !edit.retainedRanges.isEmpty }
+    var canExport: Bool { !closed && !loading && !saving && tracks.contains { !$0.edit.retainedRanges.isEmpty } }
 
     private func prepareExport() async throws -> URL {
         if let renderedURL { return renderedURL }
-        guard !closed, !loading, !edit.retainedRanges.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
+        guard !closed, !loading, tracks.contains(where: { !$0.edit.retainedRanges.isEmpty }) else { throw CocoaError(.fileReadNoSuchFile) }
         let target = FileManager.default.temporaryDirectory.appendingPathComponent("video-editor-\(UUID().uuidString).mp4")
         do {
-            try await VideoEditorMedia.export(url: url, edit: edit, to: target) { session in
+            let sessionReady: (AVAssetExportSession) -> Void = { session in
                 if self.closed { session.cancelExport() }
                 else { self.exportSession = session }
+            }
+            if additionalTracks.isEmpty {
+                try await VideoEditorMedia.export(url: url, edit: edit, to: target, sessionReady: sessionReady)
+            } else {
+                try await VideoEditorMedia.export(tracks: mediaTracks, to: target, sessionReady: sessionReady)
             }
             guard !closed else { throw CancellationError() }
             let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
@@ -300,7 +417,7 @@ final class VideoEditorModel: ObservableObject {
 
     // One snapshot per gesture, regardless of the number of mouse-drag updates.
     func beginEdit() {
-        guard !closed, !loading, !saving, pendingEdit == nil else { return }
+        guard !closed, !loading, !session.saving, pendingEdit == nil else { return }
         pendingEdit = snapshot()
     }
 
@@ -313,9 +430,9 @@ final class VideoEditorModel: ObservableObject {
         changed(pausePlayback: pausePlayback)
     }
 
-    var canUndo: Bool { !closed && !loading && !saving && pendingEdit == nil && !undoHistory.isEmpty }
+    var canUndo: Bool { !closed && !loading && !session.saving && pendingEdit == nil && !undoHistory.isEmpty }
     var canDeleteSegment: Bool {
-        !closed && !loading && !saving && pendingEdit == nil
+        !closed && !loading && !session.saving && pendingEdit == nil
             && selectedSegment.map { edit.retainedRanges.contains($0) } == true
     }
 
@@ -326,7 +443,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func setOutputVolume(_ volume: Double, continuous: Bool = false) {
-        guard !closed, !loading, !saving, volume.isFinite else { return }
+        guard !closed, !loading, !session.saving, volume.isFinite else { return }
         if !continuous { beginEdit() }
         edit.audioVolume = Float(min(1, max(0, volume)))
         edit.audioMuted = false
@@ -335,7 +452,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func toggleOutputMute() {
-        guard !closed, !loading, !saving else { return }
+        guard !closed, !loading, !session.saving else { return }
         beginEdit()
         if edit.audioMuted || edit.audioVolume == 0 {
             edit.audioMuted = false
@@ -403,7 +520,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func joinGap(_ id: UUID) {
-        guard !closed, !loading, !saving, pendingEdit == nil,
+        guard !closed, !loading, !session.saving, pendingEdit == nil,
               let range = gapRange(containing: id) else { return }
         let ids = Set(gapCuts(containing: id).map(\.id))
         beginEdit()
@@ -424,7 +541,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func resetEdits() {
-        guard !closed, !loading, !saving else { return }
+        guard !closed, !loading, !session.saving else { return }
         beginEdit()
         edit = VideoEdit(duration: edit.duration)
         selected = nil
@@ -520,8 +637,8 @@ final class VideoEditorModel: ObservableObject {
         panel.begin { [weak self] response in
             guard let self else { return }
             guard response == .OK, let destination = panel.url else { self.saving = false; return }
-            guard destination.standardizedFileURL != self.url.standardizedFileURL else {
-                self.error = "Choose a different name to keep your original recording."
+            guard !self.tracks.contains(where: { destination.standardizedFileURL == $0.url.standardizedFileURL }) else {
+                self.error = "Choose a different name to keep your original recordings."
                 self.saving = false
                 return
             }
@@ -539,6 +656,8 @@ final class VideoEditorModel: ObservableObject {
 
     func close() {
         closed = true
+        additionalTracks.forEach { $0.close() }
+        trackSubscriptions.removeAll()
         waveformDecodeTask?.cancel()
         waveformTask?.cancel()
         pause()
@@ -604,44 +723,30 @@ private struct EditorClickCursor: ViewModifier {
     }
 }
 
-private struct VideoEditorView: View {
+struct VideoEditorView: View {
     @ObservedObject var model: VideoEditorModel
     let onFinish: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        VStack(spacing: 0) {
+        VSplitView {
             EditorPlayer(player: model.player)
-                .frame(minHeight: 250, maxHeight: .infinity)
+                .frame(minHeight: 100, idealHeight: 280, maxHeight: .infinity)
                 .background(.black)
-            VStack(spacing: 8) {
+            VStack(spacing: 4) {
                 ZStack {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 6) {
                         Text("\(Self.time(model.position)) / \(Self.time(model.outputDuration))")
                             .monospacedDigit()
                             .help("Source position / edited duration")
                         Spacer()
-                        VStack(alignment: .trailing, spacing: 5) {
-                            Text(model.saving ? "Exporting…" : model.sizeText).monospacedDigit()
-                                .help("Estimated edited file size; exact size is shown after export")
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) {
-                                    model.showSpeedCurve.toggle()
-                                }
-                            } label: {
-                                Image(systemName: "speaker.wave.2")
-                            }
-                            .accessibilityLabel(model.showSpeedCurve ? "Hide speed curve" : "Show speed curve")
-                            .accessibilityValue(model.showSpeedCurve ? "Expanded" : "Collapsed")
-                            .help(model.showSpeedCurve ? "Hide speed curve" : "Show speed curve")
-                            .background(model.showSpeedCurve ? Color.accentColor.opacity(0.2) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
-                            .modifier(EditorClickCursor())
-                        }
+                        Text(model.saving ? "Exporting…" : model.sizeText).monospacedDigit()
+
                     }
                     HStack(spacing: 10) {
                         Button(action: model.playFromStart) {
                             Image(systemName: "backward.end.fill")
-                                .font(.system(size: 15, weight: .semibold))
-                                .frame(width: 34, height: 34)
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 26, height: 26)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -649,12 +754,12 @@ private struct VideoEditorView: View {
                         .accessibilityLabel("Play from start")
                         .help("Play from the beginning of the edited video")
                         .modifier(EditorClickCursor())
-                        .disabled(model.loading || model.saving || model.edit.retainedRanges.isEmpty)
+                        .disabled(!model.canExport)
                         Button(action: model.togglePlayback) {
                             Image(systemName: model.playing ? "pause.fill" : "play.fill")
-                                .font(.system(size: 28, weight: .semibold))
+                                .font(.system(size: 18, weight: .semibold))
                                 .offset(x: model.playing ? 0 : 2)
-                                .frame(width: 64, height: 56)
+                                .frame(width: 38, height: 32)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -664,46 +769,57 @@ private struct VideoEditorView: View {
                         .keyboardShortcut(.space, modifiers: [])
                         .modifier(EditorClickCursor())
                         .disabled(model.loading)
-                        Color.clear.frame(width: 34, height: 34)
+                        Color.clear.frame(width: 26, height: 26)
                             .accessibilityHidden(true)
                             .allowsHitTesting(false)
                     }
                 }
-                EditorTimeline(model: model, curveExpansion: model.showSpeedCurve ? 1 : 0)
-                    .frame(height: model.showSpeedCurve ? 260 : 136)
+                TrackListScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
+                            TrackTimelineRow(track: track, session: model, index: index, active: model.activeTrackID == track.id || (model.activeTrackID == nil && index == 0))
+                        }
+                    }
+                }
+                .frame(minHeight: 90, maxHeight: .infinity)
                 if let error = model.error {
                     HStack {
                         Text(error).foregroundStyle(.red).textSelection(.enabled)
 
                     }
                 }
-                HStack(spacing: 12) {
-                    Button(action: model.addCut) {
+                HStack(spacing: 6) {
+                    Button(action: model.addEmptyTrack) {
+                        Label("Add Track", systemImage: "plus")
+                    }
+                    .help("Add an empty track from the selected video. Drag in it to create footage; paste a video to add another source.")
+                    .disabled(model.loading || model.saving)
+                    Button(action: model.activeTrack.addCut) {
                         Label("Add Cut", systemImage: "scissors")
                     }
                     .keyboardShortcut("c", modifiers: [])
                     .help("Split the blue filmstrip at the playhead (C). Drag the handles apart to trim.")
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
-                    Button(action: model.undoEdit) {
+                    Button(action: model.activeTrack.undoEdit) {
                         Image(systemName: "arrow.uturn.backward")
                     }
                     .keyboardShortcut("u", modifiers: [])
                     .accessibilityLabel("Undo edit")
                     .help("Undo the latest edit, including splits, segment deletion, and trimming (U)")
                     .modifier(EditorClickCursor())
-                    .disabled(!model.canUndo)
-                    Button(action: model.deleteSelectedSegment) {
+                    .disabled(!model.activeTrack.canUndo)
+                    Button(action: model.activeTrack.deleteSelectedSegment) {
                         Image(systemName: "trash")
                     }
                     .keyboardShortcut("d", modifiers: [])
                     .accessibilityLabel("Delete selected segment")
                     .help("Delete the highlighted segment (D or X); U undoes it")
                     .modifier(EditorClickCursor())
-                    .disabled(!model.canDeleteSegment)
-                    if let point = model.edit.points.first(where: { $0.id == model.selected }) {
+                    .disabled(!model.activeTrack.canDeleteSegment)
+                    if let point = model.activeTrack.edit.points.first(where: { $0.id == model.activeTrack.selected }) {
                         Text(String(format: "%.3f×", point.speed)).monospacedDigit()
-                        Button(action: model.removePoint) {
+                        Button(action: model.activeTrack.removePoint) {
                             Image(systemName: "trash")
                         }
                         .accessibilityLabel("Remove speed point")
@@ -713,8 +829,9 @@ private struct VideoEditorView: View {
                     }
                     Spacer()
                     Button {
-                        model.viewportZoomed = false
-                        model.zoomResetToken += 1
+                        model.timelineZoom = 1
+                        model.timelineStart = 0
+                        model.tracks.forEach { $0.viewportZoomed = false; $0.zoomResetToken += 1 }
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
@@ -722,7 +839,7 @@ private struct VideoEditorView: View {
                     .help("Reset speed and timeline zoom")
                     .modifier(EditorClickCursor())
                     .disabled(!model.viewportZoomed)
-                    Button(action: model.resetEdits) {
+                    Button(action: model.activeTrack.resetEdits) {
                         Image(systemName: "arrow.counterclockwise")
                     }
                     .accessibilityLabel("Reset edits")
@@ -754,12 +871,80 @@ private struct VideoEditorView: View {
                     .modifier(EditorClickCursor())
                     .disabled(!model.canExport)
                 }
-            }.padding(12).background(.background)
+            }.padding(6).background(.background)
+                .controlSize(.small)
+                .font(.system(size: 11))
+                .frame(minHeight: 160, idealHeight: 320, maxHeight: .infinity)
         }.overlay { if model.loading { ProgressView("Loading recording…").padding().background(.regularMaterial) } }
     }
 
     static func time(_ seconds: Double) -> String {
         let value = max(0, seconds.isFinite ? seconds : 0)
         return String(format: "%02d:%05.2f", Int(value) / 60, value.truncatingRemainder(dividingBy: 60))
+    }
+}
+
+/// Overlay scrollers leave more room for tracks and fade when scrolling stops.
+struct TrackListScrollView<Content: View>: NSViewRepresentable {
+    let content: Content
+
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        scroll.scrollerStyle = .overlay
+        scroll.drawsBackground = false
+        let document = NSHostingView(rootView: content)
+        document.sizingOptions = [.intrinsicContentSize]
+        scroll.documentView = document
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        (scroll.documentView as? NSHostingView<Content>)?.rootView = content
+    }
+}
+
+private struct TrackTimelineRow: View {
+    @ObservedObject var track: VideoEditorModel
+    @ObservedObject var session: VideoEditorModel
+    let index: Int
+    let active: Bool
+
+    var body: some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 5) {
+                Button {
+                    track.activate()
+                    track.showWaveform.toggle()
+                } label: {
+                    Label("Audio", systemImage: track.showWaveform ? "chevron.down" : "chevron.right")
+                }
+                .help("Show or hide this track's audio levels")
+                Text("\(index + 1) · \(track.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button {
+                    track.activate()
+                    track.showSpeedCurve.toggle()
+                } label: {
+                    Label("Speed", systemImage: "speedometer")
+                }
+                .help("Show or hide this track's speed curve")
+            }
+            .font(.system(size: 10))
+            .controlSize(.mini)
+            EditorTimeline(model: track, curveExpansion: track.showSpeedCurve ? 1 : 0)
+                .frame(height: (track.showSpeedCurve ? 184 : 84) - (track.showWaveform ? 0 : 24))
+        }
+        .padding(3)
+        .background(active ? Color.accentColor.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(active ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.2)))
+        .onTapGesture { track.activate() }
+        .disabled(session.saving)
     }
 }

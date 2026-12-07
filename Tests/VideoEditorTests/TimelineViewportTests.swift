@@ -1,0 +1,167 @@
+import AppKit
+import SwiftUI
+import Testing
+import VideoEditorCore
+@testable import VideoEditor
+
+@MainActor
+struct TimelineViewportTests {
+    private func model(duration: Double) -> VideoEditorModel {
+        let model = VideoEditorModel(url: URL(fileURLWithPath: "/missing/video.mp4"))
+        model.edit = VideoEdit(duration: duration)
+        model.loading = false
+        return model
+    }
+
+    private func scrollEvent(at point: NSPoint, x: Int32 = 0, y: Int32, modifiers: CGEventFlags = []) throws -> NSEvent {
+        let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                     wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0))
+        // CGEvent uses screen coordinates while NSEvent uses bottom-left coordinates.
+        cg.flags = modifiers
+        cg.location = .zero
+        let initial = try #require(NSEvent(cgEvent: cg)).locationInWindow
+        cg.location = CGPoint(x: point.x, y: initial.y - point.y)
+        return try #require(NSEvent(cgEvent: cg))
+    }
+
+    private func waitForViewport(_ views: [VideoTimelineView], root: VideoEditorModel) async throws {
+        let expected = String(format: "time %.2f–%.2f seconds", root.timelineStart,
+                              root.timelineStart + root.timelineDuration / root.timelineZoom)
+        func updated() -> Bool {
+            views.allSatisfy { ($0.accessibilityValue() as? String)?.contains(expected) == true }
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !updated(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(updated())
+    }
+
+    @Test func zoomAndPanFromAnyRowRefreshEveryLaneAndPreserveTheTimeAnchor() async throws {
+        let root = model(duration: 20)
+        let shorter = model(duration: 5)
+        shorter.parent = root
+        root.additionalTracks = [shorter]
+        defer { root.close() }
+        let views = [root, shorter].map { model in
+            let view = VideoTimelineView(model: model)
+            view.frame = NSRect(x: 0, y: 0, width: 1000, height: 136)
+            view.refreshViewport()
+            return view
+        }
+        // Zoom over empty space beyond the short clip. The shared time under
+        // the pointer must remain fixed instead of jumping to that clip's end.
+        let pointer = NSPoint(x: 38 + 946 * 0.75, y: 60)
+        for source in views {
+            source.scrollWheel(with: try scrollEvent(at: pointer, y: -30))
+            #expect(root.timelineZoom == 1)
+            #expect(root.timelineStart == 0)
+        }
+
+        for source in views.reversed() {
+            views.forEach { $0.needsDisplay = false }
+            source.scrollWheel(with: try scrollEvent(at: pointer, y: -30, modifiers: .maskControl))
+            let expectedZoom = source === views[1] ? exp(0.36) : exp(0.72)
+            #expect(abs(root.timelineZoom - expectedZoom) < 0.0001)
+            #expect(abs(root.timelineStart + 0.75 * 20 / root.timelineZoom - 15) < 0.0001)
+            try await waitForViewport(views, root: root)
+            let values = views.map { $0.accessibilityValue() as? String }
+            #expect(values[0] == values[1])
+        }
+        views.forEach { $0.needsDisplay = false }
+        let beforePan = root.timelineStart
+        views[1].scrollWheel(with: try scrollEvent(at: pointer, x: 30, y: 0, modifiers: .maskShift))
+        #expect(root.timelineStart < beforePan)
+        try await waitForViewport(views, root: root)
+        #expect(views[0].accessibilityValue() as? String == views[1].accessibilityValue() as? String)
+        // The speed graph uses the same Control-scroll time zoom gesture.
+        root.showSpeedCurve = true
+        let zoomBeforeGraph = root.timelineZoom
+        views[0].scrollWheel(with: try scrollEvent(at: NSPoint(x: pointer.x, y: 30), y: -20, modifiers: .maskControl))
+        #expect(root.timelineZoom > zoomBeforeGraph)
+        try await waitForViewport(views, root: root)
+        #expect((views[0].accessibilityValue() as? String)?.contains("Speed 1×–10×") == true)
+        let scroller = try #require(views[0].subviews.compactMap { $0 as? NSScroller }.first)
+        #expect(scroller.isHidden)
+        let hover = try #require(NSEvent.enterExitEvent(with: .mouseEntered, location: pointer, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil))
+        views[0].mouseEntered(with: hover)
+        #expect(!scroller.isHidden)
+        views[0].mouseExited(with: hover)
+        #expect(scroller.isHidden)
+        root.timelineZoom = 1
+        root.timelineStart = 0
+        views.forEach { $0.needsDisplay = false }
+        try await waitForViewport(views, root: root)
+        #expect((views[1].accessibilityValue() as? String)?.contains("time 0.00–20.00") == true)
+    }
+
+    @Test func trackListUsesOverlayScrollbarWhenRowsOverflow() async throws {
+        let content = VStack(spacing: 0) {
+            ForEach(0..<5) { _ in Color.clear.frame(height: 140) }
+        }
+        let view = TrackListScrollView { content }
+        // Build through a hosting view to exercise the representable and layout.
+        let host = NSHostingView(rootView: view)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 200),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 200)
+        host.layoutSubtreeIfNeeded()
+        func findScroll(_ view: NSView) -> NSScrollView? {
+            (view as? NSScrollView) ?? view.subviews.lazy.compactMap(findScroll).first
+        }
+        let scroll = try #require(findScroll(host))
+        try await Task.sleep(for: .milliseconds(30))
+        host.layoutSubtreeIfNeeded()
+        scroll.layoutSubtreeIfNeeded()
+        #expect(scroll.scrollerStyle == .overlay)
+        #expect(scroll.hasVerticalScroller)
+        #expect(scroll.documentView!.frame.height >= 700)
+        #expect(scroll.documentView!.frame.width <= scroll.contentView.bounds.width + 1)
+
+    }
+    @Test func compactEditorHasResizablePreviewAndScrollsTracksWithoutZooming() async throws {
+        _ = NSApplication.shared
+        let root = model(duration: 20)
+        let children = (0..<5).map { _ in model(duration: 20) }
+        children.forEach { $0.parent = root }
+        root.additionalTracks = children
+        defer { root.close() }
+        let host = NSHostingView(rootView: VideoEditorView(model: root, onFinish: {}))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+        host.layoutSubtreeIfNeeded()
+        func descendants<T: NSView>(_ view: NSView, of type: T.Type) -> [T] {
+            (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0, of: type) }
+        }
+        let split = try #require(descendants(host, of: NSSplitView.self).first)
+        #expect(!split.isVertical)
+        let before = split.subviews[0].frame.height
+        split.setPosition(130, ofDividerAt: 0)
+        try await Task.sleep(for: .milliseconds(40))
+        host.layoutSubtreeIfNeeded()
+        #expect(split.subviews[0].frame.height < before)
+        #expect(split.subviews[0].frame.height >= 100)
+        #expect(split.frame.height <= 480)
+        let scroll = try #require(descendants(host, of: NSScrollView.self).first { $0.hasVerticalScroller })
+        let lane = try #require(descendants(scroll, of: VideoTimelineView.self).first)
+        #expect(lane.frame.height == 84)
+        #expect(scroll.contentView.bounds.height >= 180)
+        let beforeScroll = scroll.contentView.bounds.origin.y
+        let localPoint = lane.convert(NSPoint(x: 500, y: 60), to: nil)
+        lane.scrollWheel(with: try scrollEvent(at: localPoint, y: -80))
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(scroll.contentView.bounds.origin.y > beforeScroll)
+        #expect(root.timelineZoom == 1)
+        #expect(root.timelineStart == 0)
+
+    }
+
+}

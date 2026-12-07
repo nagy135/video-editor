@@ -115,7 +115,15 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             else { NSSound.beep() }
             return
         }
-        urls.forEach { open($0) }
+        if let editor = editors.values.first(where: { $0.window === NSApp.keyWindow }) {
+            editor.addVideos(urls)
+        } else {
+            let first = urls[0]
+            open(first)
+            if let editor = editors.values.first(where: { $0.window === NSApp.keyWindow }), urls.count > 1 {
+                editor.addVideos(Array(urls.dropFirst()))
+            }
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

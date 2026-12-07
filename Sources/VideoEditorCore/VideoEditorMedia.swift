@@ -44,6 +44,95 @@ public enum VideoEditorMedia {
         return composition
     }
 
+    public struct TimelineMedia {
+        public let composition: AVMutableComposition
+        public let videoComposition: AVMutableVideoComposition
+        public let audioMix: AVMutableAudioMix
+    }
+
+    /// Each retained segment stays at its timeline position; later rows appear
+    /// above earlier rows when footage overlaps, while their audio is mixed.
+    public static func timeline(tracks: [VideoTrack]) async throws -> TimelineMedia {
+        let composition = AVMutableComposition()
+        var layers: [(AVMutableCompositionTrack, CMTimeRange, CGAffineTransform)] = []
+        var audioParameters: [AVAudioMixInputParameters] = []
+        var renderSize = CGSize(width: 640, height: 360)
+        var foundVideo = false
+        for track in tracks {
+            for range in track.edit.retainedRanges {
+                try Task.checkCancellation()
+                var edit = track.edit
+                edit.start = range.lowerBound
+                edit.end = range.upperBound
+                edit.cuts = []
+                let clip = try await self.composition(url: track.url, edit: edit, includeAudio: edit.effectiveAudioVolume > 0)
+                let insertion = CMTime(seconds: range.lowerBound, preferredTimescale: 60000)
+                let clipRange = CMTimeRange(start: .zero, duration: clip.duration)
+                for source in clip.tracks {
+                    guard let target = composition.addMutableTrack(withMediaType: source.mediaType,
+                        preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
+                    try target.insertTimeRange(clipRange, of: source, at: insertion)
+                    if source.mediaType == .video {
+                        let size = try await source.load(.naturalSize)
+                        let transform = try await source.load(.preferredTransform)
+                        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+                        if !foundVideo {
+                            renderSize = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+                            foundVideo = true
+                        }
+                        let scale = min(renderSize.width / max(1, abs(bounds.width)), renderSize.height / max(1, abs(bounds.height)))
+                        let fitted = transform.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                            .concatenating(CGAffineTransform(translationX: (renderSize.width - abs(bounds.width) * scale) / 2,
+                                                           y: (renderSize.height - abs(bounds.height) * scale) / 2))
+                        layers.append((target, CMTimeRange(start: insertion, duration: clip.duration), fitted))
+                    } else if source.mediaType == .audio {
+                        let parameters = AVMutableAudioMixInputParameters(track: target)
+                        parameters.setVolume(edit.effectiveAudioVolume, at: .zero)
+                        audioParameters.append(parameters)
+                    }
+                }
+            }
+        }
+        guard foundVideo else { throw CocoaError(.fileReadCorruptFile) }
+        let video = AVMutableVideoComposition()
+        video.renderSize = renderSize
+        video.frameDuration = CMTime(value: 1, timescale: 30)
+        let boundaries = Set(([0.0, composition.duration.seconds] + layers.flatMap { [$0.1.start.seconds, $0.1.end.seconds] })).sorted()
+        video.instructions = zip(boundaries, boundaries.dropFirst()).compactMap { start, end in
+            guard end > start else { return nil }
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000),
+                                                duration: CMTime(seconds: end - start, preferredTimescale: 60000))
+            instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
+            instruction.layerInstructions = layers.reversed().filter {
+                $0.1.start.seconds < end - 0.000001 && $0.1.end.seconds > start + 0.000001
+            }.map { track, _, transform in
+                let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
+                layer.setTransform(transform, at: instruction.timeRange.start)
+                return layer
+            }
+            return instruction
+        }
+        let audio = AVMutableAudioMix()
+        audio.inputParameters = audioParameters
+        return TimelineMedia(composition: composition, videoComposition: video, audioMix: audio)
+    }
+
+    public static func export(tracks: [VideoTrack], to destination: URL,
+                              sessionReady: (AVAssetExportSession) -> Void) async throws {
+        let media = try await timeline(tracks: tracks)
+        guard let session = AVAssetExportSession(asset: media.composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        session.videoComposition = media.videoComposition
+        session.audioMix = media.audioMix
+        session.audioTimePitchAlgorithm = .varispeed
+        sessionReady(session)
+        try Task.checkCancellation()
+        try await session.export(to: destination, as: .mp4)
+    }
+
     public static func export(url: URL, edit: VideoEdit, to destination: URL,
                        sessionReady: (AVAssetExportSession) -> Void) async throws {
         let composition = try await composition(url: url, edit: edit, includeAudio: edit.effectiveAudioVolume > 0)

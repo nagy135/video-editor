@@ -107,14 +107,14 @@ struct SegmentEditingTests {
         #expect(!model.showSpeedCurve)
         for expanded in [false, true] {
             model.showSpeedCurve = expanded
-            let location = view.convert(NSPoint(x: 38 + 946 * 0.75, y: expanded ? 210 : 86), to: nil)
+            let location = view.convert(NSPoint(x: 38 + 946 * 0.75, y: expanded ? 160 : 60), to: nil)
             let click = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: location,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             view.mouseDown(with: click)
             view.mouseUp(with: click)
             #expect(model.selectedSegment == 6..<12)
             let beforeAudioClick = model.edit
-            let audioLocation = view.convert(NSPoint(x: 38 + 946 * 0.75, y: expanded ? 160 : 36), to: nil)
+            let audioLocation = view.convert(NSPoint(x: 38 + 946 * 0.75, y: expanded ? 130 : 30), to: nil)
             let audioClick = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: audioLocation,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             view.mouseDown(with: audioClick)
@@ -140,7 +140,7 @@ struct SegmentEditingTests {
         let view = VideoTimelineView(model: model)
         view.frame = NSRect(x: 0, y: 0, width: 1000, height: 198)
         view.setCurveExpansion(0.5)
-        for y in [98.0, 148] {
+        for y in [80.0, 110] {
             let location = view.convert(NSPoint(x: 38 + 946 * 0.75, y: y), to: nil)
             let click = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: location,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
@@ -153,7 +153,7 @@ struct SegmentEditingTests {
         }
     }
 
-    @Test func draggingGapDoesNotMoveCutOrCreateUndoStep() throws {
+    @Test func draggingGapCreatesFootageAndCanBeUndone() throws {
         let model = model()
         defer { model.close() }
         model.edit.cuts = [VideoCut(start: 4, end: 8)]
@@ -161,16 +161,18 @@ struct SegmentEditingTests {
         let view = VideoTimelineView(model: model)
         view.frame = NSRect(x: 0, y: 0, width: 1000, height: 136)
         func event(_ type: NSEvent.EventType, time: Double) throws -> NSEvent {
-            let location = view.convert(NSPoint(x: 38 + 946 * time / 12, y: 86), to: nil)
+            let location = view.convert(NSPoint(x: 38 + 946 * time / 12, y: 60), to: nil)
             return try #require(NSEvent.mouseEvent(with: type, location: location,
                 modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         }
         view.mouseDown(with: try event(.leftMouseDown, time: 6))
         view.mouseDragged(with: try event(.leftMouseDragged, time: 9))
         view.mouseUp(with: try event(.leftMouseUp, time: 9))
+        #expect(model.edit.retainedRanges == [0..<4, 6..<12])
+        #expect(model.canUndo)
+        #expect(model.selectedSegment == 6..<12)
+        model.undoEdit()
         #expect(model.edit == before)
-        #expect(!model.canUndo)
-        #expect(model.selectedCut == model.edit.cuts[0].id)
     }
 
     @Test func joinGapRestoresOverlappingRemovedFootageAndMergesSeamsWithUndo() {
@@ -220,7 +222,7 @@ struct SegmentEditingTests {
         #expect(model.selectedCut == nil)
         let view = VideoTimelineView(model: model)
         view.frame = NSRect(x: 0, y: 0, width: 1000, height: 136)
-        let location = view.convert(NSPoint(x: 38 + 946 * 0.5 - 5, y: 86), to: nil)
+        let location = view.convert(NSPoint(x: 38 + 946 * 0.5 - 5, y: 60), to: nil)
         let click = try #require(NSEvent.mouseEvent(with: .leftMouseDown, location: location,
             modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         view.mouseDown(with: click)
@@ -240,7 +242,7 @@ struct SegmentEditingTests {
             let view = VideoTimelineView(model: model)
             view.frame = NSRect(x: 0, y: 0, width: 1000, height: 136)
             func event(_ type: NSEvent.EventType, at time: Double) throws -> NSEvent {
-                let location = view.convert(NSPoint(x: 38 + 946 * time / 12 + (left ? -5 : 5), y: 86), to: nil)
+                let location = view.convert(NSPoint(x: 38 + 946 * time / 12 + (left ? -5 : 5), y: 60), to: nil)
                 return try #require(NSEvent.mouseEvent(with: type, location: location,
                     modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
             }

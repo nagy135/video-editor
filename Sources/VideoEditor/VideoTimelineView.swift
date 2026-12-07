@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import VideoEditorCore
 
 @MainActor
@@ -40,8 +41,10 @@ private final class HoverAudioControl: NSView {
 @MainActor
 final class VideoTimelineView: NSView {
     private let model: VideoEditorModel
-    private enum Drag { case start, end, scrub, point(UUID), cutStart(UUID), cutEnd(UUID), gap(UUID) }
+    private var sessionSubscription: AnyCancellable?
+    private enum Drag { case start, end, scrub, point(UUID), cutStart(UUID), cutEnd(UUID), gap(UUID), create(Double) }
     private var drag: Drag?
+    private var creationEdit: VideoEdit?
     private var edited = false
     private var cutDragOffset = 0.0
     private let joinButton = NSButton()
@@ -77,18 +80,25 @@ final class VideoTimelineView: NSView {
 
     private var isDraggingStart: Bool { if case .start = drag { return true }; return false }
     private var isDraggingEnd: Bool { if case .end = drag { return true }; return false }
+    private var timelineHovered = false
     private var cursorTracking: NSTrackingArea?
     private var speedSpan = 9.0
-    private var timeZoom = 1.0
-    private var visibleStart = 0.0
+    private var timeZoom: Double {
+        get { model.session.timelineZoom }
+        set { model.session.timelineZoom = newValue }
+    }
+    private var visibleStart: Double {
+        get { model.session.timelineStart }
+        set { model.session.timelineStart = newValue }
+    }
     private var resetToken = 0
     private let timeScroller = NSScroller(frame: NSRect(x: 0, y: 0, width: 200, height: 12))
     private var accessibilityViewport = ""
-    private var visibleDuration: Double { model.edit.duration / timeZoom }
+    private var visibleDuration: Double { model.timelineDuration / timeZoom }
     private var visibleEnd: Double { visibleStart + visibleDuration }
     private var animatedExpansion: Double?
     private var curveExpansion: Double { animatedExpansion ?? (model.showSpeedCurve ? 1 : 0) }
-    private var curveBottom: Double { 8 + 124 * curveExpansion }
+    private var curveBottom: Double { 8 + 100 * curveExpansion }
 
     func setCurveExpansion(_ expansion: Double) {
         animatedExpansion = min(1, max(0, expansion))
@@ -98,9 +108,9 @@ final class VideoTimelineView: NSView {
         needsDisplay = true
     }
 
-    private var graph: NSRect { NSRect(x: 38, y: 8 - 124 * (1 - curveExpansion), width: max(1, bounds.width - 54), height: 112) }
-    private var audio: NSRect { NSRect(x: graph.minX, y: 18 + 124 * curveExpansion, width: graph.width, height: 44) }
-    private var strip: NSRect { NSRect(x: graph.minX, y: audio.maxY + 8, width: graph.width, height: 42) }
+    private var graph: NSRect { NSRect(x: 38, y: 8 - 100 * (1 - curveExpansion), width: max(1, bounds.width - 54), height: 88) }
+    private var audio: NSRect { NSRect(x: graph.minX, y: 18 + 100 * curveExpansion, width: graph.width, height: 24) }
+    private var strip: NSRect { NSRect(x: graph.minX, y: audio.maxY + 4 - (model.showWaveform ? 0 : 24), width: graph.width, height: 30) }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -133,7 +143,7 @@ final class VideoTimelineView: NSView {
         setAccessibilityElement(true)
         setAccessibilityLabel("Speed curve, audio waveform, trim and cut timeline")
         timeScroller.controlSize = .small
-        timeScroller.scrollerStyle = .legacy
+        timeScroller.scrollerStyle = .overlay
         timeScroller.target = self
         timeScroller.action = #selector(scrollTime)
         timeScroller.isHidden = true
@@ -168,13 +178,24 @@ final class VideoTimelineView: NSView {
         }
         addSubview(audioControls)
         updateVolumeControls()
-        toolTip = "Click or drag the audio waveform to scrub to speech. Scroll over the graph to zoom toward 1×; scroll over the filmstrip to zoom in time. Scroll sideways or use the scrollbar to pan. Click the speed graph to add speed points from 1× to 10×. Drag filmstrip ends to trim; drag inside to scrub. Press C to split the blue filmstrip. Drag the left handle left or the right handle right to trim away from the split; Click a gap for its join button to restore footage. Click a segment to select it; D or X deletes it. U undoes the latest edit."
+        // SwiftUI can skip updating an unchanged row's representable. Observe
+        // the shared session here so every native lane redraws after a zoom/pan.
+        // Delivery on the next run-loop turn reads the newly published values.
+        sessionSubscription = model.session.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in
+                MainActor.assumeIsolated { self?.refreshViewport() }
+            }
+        toolTip = "Click or drag the audio waveform to scrub to speech. Scroll to move through tracks. Control-scroll or pinch to zoom all timelines; Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×. Drag filmstrip ends to trim; drag inside to scrub. Press C to split the blue filmstrip. Drag the left handle left or the right handle right to trim away from the split; Drag empty filmstrip space to create a segment. Click a gap for its join button to restore footage. Click a segment to select it; D or X deletes it. U undoes the latest edit."
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func x(_ time: Double) -> Double { graph.minX + (time - visibleStart) / max(0.001, visibleDuration) * graph.width }
     private func y(_ speed: Double) -> Double { graph.maxY - (speed - 1) / speedSpan * graph.height }
-    private func time(_ x: Double) -> Double { min(model.edit.duration, max(0, visibleStart + (x - graph.minX) / graph.width * visibleDuration)) }
+    private func timelineTime(_ x: Double) -> Double {
+        min(model.timelineDuration, max(0, visibleStart + (x - graph.minX) / graph.width * visibleDuration))
+    }
+    private func time(_ x: Double) -> Double { min(model.edit.duration, timelineTime(x)) }
     private func speed(_ y: Double) -> Double { min(1 + speedSpan, max(1, 1 + (graph.maxY - y) / graph.height * speedSpan)) }
 
     func refreshViewport() {
@@ -198,12 +219,12 @@ final class VideoTimelineView: NSView {
     }
 
     private func updateScroller() {
-        let frame = NSRect(x: strip.minX, y: strip.maxY + 8, width: strip.width, height: 12)
+        let frame = NSRect(x: strip.minX, y: strip.maxY - 12, width: strip.width, height: 12)
         if timeScroller.frame != frame { timeScroller.frame = frame }
-        let hidden = timeZoom <= 1
+        let hidden = timeZoom <= 1 || !timelineHovered
         if timeScroller.isHidden != hidden { timeScroller.isHidden = hidden }
         if timeScroller.knobProportion != 1 / timeZoom { timeScroller.knobProportion = 1 / timeZoom }
-        let overflow = model.edit.duration - visibleDuration
+        let overflow = model.timelineDuration - visibleDuration
         let position = overflow > 0 ? visibleStart / overflow : 0
         if timeScroller.doubleValue != position { timeScroller.doubleValue = position }
         let selection = model.selectedSegment.map { String(format: "; selected segment %.2f–%.2f seconds", $0.lowerBound, $0.upperBound) } ?? ""
@@ -215,6 +236,7 @@ final class VideoTimelineView: NSView {
     }
 
     private func updateVolumeControls() {
+        audioControls.isHidden = !model.showWaveform
         let muted = model.edit.effectiveAudioVolume == 0
         let showSlider = volumeSlider.trackingGesture || (!muted && audioControlsHovered)
         audioControls.frame = NSRect(x: 3, y: audio.midY - 14, width: showSlider ? 132 : 26, height: 28)
@@ -274,7 +296,7 @@ final class VideoTimelineView: NSView {
     }
 
     private func viewportChanged() {
-        model.viewportZoomed = timeZoom > 1.00001 || speedSpan < 8.99999
+        model.session.viewportZoomed = timeZoom > 1.00001 || speedSpan < 8.99999
         updateScroller()
         updateJoinButton()
         updateVolumeControls()
@@ -282,7 +304,7 @@ final class VideoTimelineView: NSView {
     }
 
     @objc private func scrollTime() {
-        let overflow = max(0, model.edit.duration - visibleDuration)
+        let overflow = max(0, model.timelineDuration - visibleDuration)
         switch timeScroller.hitPart {
         case .decrementPage: visibleStart -= visibleDuration * 0.8
         case .incrementPage: visibleStart += visibleDuration * 0.8
@@ -292,16 +314,16 @@ final class VideoTimelineView: NSView {
         viewportChanged()
     }
 
-    private func zoom(by amount: Double, at p: NSPoint) {
+    private func zoom(by amount: Double, at p: NSPoint, timelineOnly: Bool = false) {
         guard drag == nil, !model.loading, model.edit.duration > 0 else { return }
-        if model.showSpeedCurve, p.y < curveBottom {
+        if !timelineOnly, model.showSpeedCurve, p.y < curveBottom {
             speedSpan = min(9, max(0.1, speedSpan * exp(-amount)))
         } else {
-            let anchor = time(p.x)
+            let anchor = timelineTime(p.x)
             let fraction = min(1, max(0, (p.x - graph.minX) / graph.width))
-            let limit = max(1, min(1000, model.edit.duration / 0.1))
+            let limit = max(1, min(1000, model.timelineDuration / 0.1))
             timeZoom = min(limit, max(1, timeZoom * exp(amount)))
-            visibleStart = min(max(0, model.edit.duration - visibleDuration), max(0, anchor - fraction * visibleDuration))
+            visibleStart = min(max(0, model.timelineDuration - visibleDuration), max(0, anchor - fraction * visibleDuration))
         }
         viewportChanged()
         updateCursor(at: p)
@@ -309,24 +331,28 @@ final class VideoTimelineView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(p), drag == nil else { return }
-        if !model.showSpeedCurve || p.y >= curveBottom, event.modifierFlags.contains(.shift) || abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
-            let delta = event.modifierFlags.contains(.shift) ? event.scrollingDeltaY : event.scrollingDeltaX
-            visibleStart = min(max(0, model.edit.duration - visibleDuration),
+        guard bounds.contains(p), drag == nil else { super.scrollWheel(with: event); return }
+        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+            ? event.scrollingDeltaX : event.scrollingDeltaY
+        if event.modifierFlags.contains(.control) {
+            let sensitivity = event.hasPreciseScrollingDeltas ? 0.012 : 0.12
+            zoom(by: max(-1, min(1, -Double(delta) * sensitivity)), at: p, timelineOnly: true)
+        } else if event.modifierFlags.contains(.shift) {
+            visibleStart = min(max(0, model.timelineDuration - visibleDuration),
                                max(0, visibleStart - delta / graph.width * visibleDuration))
             viewportChanged()
         } else {
-            let sensitivity = event.hasPreciseScrollingDeltas ? 0.012 : 0.12
-            zoom(by: max(-1, min(1, -Double(event.scrollingDeltaY) * sensitivity)), at: p)
+            // Let the track list consume ordinary wheel/trackpad scrolling.
+            super.scrollWheel(with: event)
         }
     }
 
     override func magnify(with event: NSEvent) {
-        zoom(by: Double(event.magnification) * 2, at: convert(event.locationInWindow, from: nil))
+        zoom(by: Double(event.magnification) * 2, at: convert(event.locationInWindow, from: nil), timelineOnly: true)
     }
 
     private func interaction(at p: NSPoint) -> Drag? {
-        guard !model.loading, !model.saving, model.edit.duration > 0, bounds.contains(p) else { return nil }
+        guard !model.loading, !model.session.saving, model.edit.duration > 0, bounds.contains(p) else { return nil }
         if model.showSpeedCurve, p.y < curveBottom {
             if let point = model.edit.points.filter({ $0.speed <= 1 + speedSpan && $0.time >= visibleStart && $0.time <= visibleEnd }).min(by: {
                 hypot(x($0.time) - p.x, y($0.speed) - p.y) < hypot(x($1.time) - p.x, y($1.speed) - p.y)
@@ -335,7 +361,7 @@ final class VideoTimelineView: NSView {
             }
             return nil // Empty graph space creates a point.
         }
-        if audio.contains(p) { return .scrub }
+        if model.showWaveform, audio.contains(p) { return .scrub }
         guard p.y >= strip.minY - 4, p.y <= strip.maxY + 4 else { return nil }
         for (cut, left) in visibleCutHandles {
             if cutHandle(cut, left: left).contains(p) { return left ? .cutStart(cut.id) : .cutEnd(cut.id) }
@@ -348,12 +374,12 @@ final class VideoTimelineView: NSView {
     }
 
     private func updateCursor(at p: NSPoint) {
-        guard !model.loading, !model.saving, model.edit.duration > 0 else { NSCursor.arrow.set(); return }
+        guard !model.loading, !model.session.saving, model.edit.duration > 0 else { NSCursor.arrow.set(); return }
         if let drag {
             switch drag {
             case .start, .end, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
             case .point, .scrub: NSCursor.closedHand.set()
-            case .gap: NSCursor.arrow.set()
+            case .gap, .create: NSCursor.crosshair.set()
             }
             return
         }
@@ -361,7 +387,7 @@ final class VideoTimelineView: NSView {
         switch interaction(at: p) {
         case .start, .end, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
         case .point, .scrub: NSCursor.openHand.set()
-        case .gap: NSCursor.arrow.set()
+        case .gap, .create: NSCursor.crosshair.set()
         case nil: (model.showSpeedCurve && p.y < curveBottom ? NSCursor.crosshair : NSCursor.arrow).set()
         }
     }
@@ -378,6 +404,8 @@ final class VideoTimelineView: NSView {
 
     override func cursorUpdate(with event: NSEvent) { updateCursor(at: convert(event.locationInWindow, from: nil)) }
     override func mouseMoved(with event: NSEvent) {
+        timelineHovered = true
+        updateScroller()
         let p = convert(event.locationInWindow, from: nil)
         if case .gap(let id) = interaction(at: p) { hoveredGap = id }
         else if !joinButton.frame.contains(p) { hoveredGap = nil }
@@ -385,8 +413,14 @@ final class VideoTimelineView: NSView {
         updateVolumeControls()
         updateCursor(at: p)
     }
-    override func mouseEntered(with event: NSEvent) { updateCursor(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseEntered(with event: NSEvent) {
+        timelineHovered = true
+        updateScroller()
+        updateCursor(at: convert(event.locationInWindow, from: nil))
+    }
     override func mouseExited(with event: NSEvent) {
+        timelineHovered = false
+        updateScroller()
         hoveredGap = nil
         updateJoinButton()
         updateVolumeControls()
@@ -398,12 +432,12 @@ final class VideoTimelineView: NSView {
         let labelAttributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor]
         if curveExpansion > 0 {
             NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: NSRect(x: 0, y: 0, width: bounds.width, height: 124 * curveExpansion)).addClip()
+            NSBezierPath(rect: NSRect(x: 0, y: 0, width: bounds.width, height: 100 * curveExpansion)).addClip()
             drawSpeedGraph()
             NSGraphicsContext.restoreGraphicsState()
         }
         guard model.edit.duration > 0 else { return }
-        drawAudio()
+        if model.showWaveform { drawAudio() }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: strip.insetBy(dx: -6, dy: -4)).addClip()
         NSColor.tertiaryLabelColor.setFill()
@@ -411,7 +445,7 @@ final class VideoTimelineView: NSView {
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: strip).addClip()
         for (index, image) in model.thumbnails.enumerated() {
-            let width = graph.width * timeZoom / 12
+            let width = graph.width * timeZoom * model.edit.duration / max(0.001, model.timelineDuration) / 12
             image.draw(in: NSRect(x: x(model.edit.duration * Double(index) / 12), y: strip.minY, width: width + 1, height: strip.height),
                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
@@ -434,6 +468,17 @@ final class VideoTimelineView: NSView {
                              width: max(2, x(cut.end) - x(cut.start) + 2), height: strip.height + 6)
             NSColor.windowBackgroundColor.setFill()
             gap.fill()
+        }
+        for overlap in model.overlaps {
+            let rect = NSRect(x: x(overlap.lowerBound), y: strip.minY,
+                              width: x(overlap.upperBound) - x(overlap.lowerBound), height: strip.height)
+            NSColor.systemRed.withAlphaComponent(0.3).setFill()
+            rect.fill()
+            NSColor.systemRed.setFill()
+            NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: 3).fill()
+            NSRect(x: rect.minX, y: rect.maxY - 3, width: rect.width, height: 3).fill()
+            NSRect(x: rect.minX, y: rect.minY, width: 2, height: rect.height).fill()
+            NSRect(x: rect.maxX - 2, y: rect.minY, width: 2, height: rect.height).fill()
         }
         for (cut, left) in visibleCutHandles {
             let handle = cutHandle(cut, left: left)
@@ -469,7 +514,7 @@ final class VideoTimelineView: NSView {
         for index in 0...4 {
             let t = visibleStart + visibleDuration * Double(index) / 4
             let text = String(format: visibleDuration < 5 ? "%.2fs" : "%.1fs", t)
-            text.draw(at: NSPoint(x: min(graph.maxX - 30, x(t)), y: 1 + 124 * curveExpansion), withAttributes: labelAttributes)
+            text.draw(at: NSPoint(x: min(graph.maxX - 30, x(t)), y: 1 + 100 * curveExpansion), withAttributes: labelAttributes)
         }
     }
 
@@ -545,11 +590,12 @@ final class VideoTimelineView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !model.loading, !model.saving else { return }
+        guard !model.loading, !model.session.saving else { return }
         let location = convert(event.locationInWindow, from: nil)
         guard location.x >= graph.minX else { return }
         window?.makeFirstResponder(self)
-        model.pause()
+        model.activate()
+        model.session.pause()
         model.beginEdit()
         let p = convert(event.locationInWindow, from: nil)
         edited = false
@@ -585,10 +631,16 @@ final class VideoTimelineView: NSView {
                     cutDragOffset = time(p.x) - (left ? cut.start : cut.end)
                 }
             case .gap(let id):
+                creationEdit = model.edit
+                drag = .create(time(p.x))
                 model.selectedCut = id
                 model.selected = nil
                 model.selectedSegment = nil
             case .scrub:
+                if strip.contains(p), !model.edit.retainedRanges.contains(where: { $0.contains(time(p.x)) }) {
+                    creationEdit = model.edit
+                    drag = .create(time(p.x))
+                }
                 model.selectSegment(at: time(p.x))
             default:
                 model.selectedCut = nil
@@ -608,6 +660,7 @@ final class VideoTimelineView: NSView {
     override func mouseUp(with event: NSEvent) {
         apply(convert(event.locationInWindow, from: nil))
         drag = nil
+        creationEdit = nil
         model.endEdit()
         updateJoinButton()
         updateVolumeControls()
@@ -664,6 +717,12 @@ final class VideoTimelineView: NSView {
                     model.focusCutSegment(id, left: false)
                 default: break
                 }
+                edited = true
+            }
+        case .create(let anchor):
+            if let original = creationEdit, abs(x(t) - x(anchor)) >= 3 {
+                model.edit = original
+                model.restoreSegment(from: anchor, to: t)
                 edited = true
             }
         case .gap, nil: break

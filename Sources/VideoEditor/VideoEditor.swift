@@ -56,6 +56,12 @@ final class VideoEditorModel: ObservableObject {
     @Published var timelineZoom = 1.0
     @Published var timelineStart = 0.0
     private var timelinePrepared = false
+    private var videoFrameSize = CGSize.zero
+    @Published private(set) var cropFrameSize = CGSize.zero
+    @Published private(set) var crop: VideoCrop?
+    @Published private(set) var cropEditing = false
+    private var editSequence = 0
+    private var cropUndoHistory: [(sequence: Int, crop: VideoCrop?)] = []
     var session: VideoEditorModel { parent ?? self }
     var tracks: [VideoEditorModel] { [self] + additionalTracks }
     var activeTrack: VideoEditorModel { tracks.first { $0.id == activeTrackID } ?? self }
@@ -132,7 +138,7 @@ final class VideoEditorModel: ObservableObject {
         let segment: Range<Double>?
         let position: Double
     }
-    @Published private var undoHistory: [EditSnapshot] = []
+    @Published private var undoHistory: [(sequence: Int, snapshot: EditSnapshot)] = []
     @Published private var pendingEdit: EditSnapshot?
     @Published var zoomResetToken = 0
     @Published var viewportZoomed = false
@@ -168,7 +174,9 @@ final class VideoEditorModel: ObservableObject {
             let asset = AVURLAsset(url: url)
             let duration = try await asset.load(.duration).seconds
             guard duration.isFinite, duration > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            let size = try await VideoEditorMedia.frameSize(of: asset)
             guard !closed else { return }
+            videoFrameSize = size
             edit = VideoEdit(duration: duration)
             let item = AVPlayerItem(asset: asset)
             sourceItem = item
@@ -348,13 +356,17 @@ final class VideoEditorModel: ObservableObject {
 
     func updateDuration() {
         if let parent { parent.updateDuration(); return }
+        invalidateExport()
+        sizeText = "Updating estimate…"
+        outputDuration = additionalTracks.isEmpty ? edit.outputDuration : mediaTracks.flatMap(\.placedRanges).map(\.upperBound).max() ?? 0
+        objectWillChange.send()
+    }
+
+    private func invalidateExport() {
         exportSession?.cancelExport()
         exportSession = nil
         if let renderedURL { try? FileManager.default.removeItem(at: renderedURL) }
         renderedURL = nil
-        sizeText = "Updating estimate…"
-        outputDuration = additionalTracks.isEmpty ? edit.outputDuration : mediaTracks.flatMap(\.placedRanges).map(\.upperBound).max() ?? 0
-        objectWillChange.send()
     }
 
     func changed(pausePlayback: Bool = true) {
@@ -364,9 +376,17 @@ final class VideoEditorModel: ObservableObject {
         // Cancel it so an obsolete composition cannot start after the edit.
         if pausePlayback { pause() }
         player.volume = additionalTracks.isEmpty ? edit.effectiveAudioVolume : 1
+        cropFrameSize = tracks.first {
+            $0.videoFrameSize != .zero && !$0.edit.retainedRanges.isEmpty
+        }?.videoFrameSize ?? videoFrameSize
         updateDuration()
         if additionalTracks.isEmpty, position < edit.start || position > edit.end { seek(min(edit.end, max(edit.start, position))) }
         error = nil
+        updateSizeEstimate()
+        if (cropEditing || crop != nil), !additionalTracks.isEmpty, canExport { seek(position) }
+    }
+
+    private func updateSizeEstimate() {
         guard tracks.contains(where: { !$0.edit.retainedRanges.isEmpty }) else {
             sizeText = "No video remaining"
             return
@@ -375,13 +395,51 @@ final class VideoEditorModel: ObservableObject {
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
            let bytes = attributes[.size] as? NSNumber, edit.duration > 0 {
             let estimate = Double(bytes.int64Value) * outputDuration / edit.duration
-            sizeText = "≈ " + ByteCountFormatter.string(fromByteCount: Int64(estimate), countStyle: .file)
+            let cropped = crop?.pixelRect(in: cropFrameSize).size ?? cropFrameSize
+            let frameArea = cropFrameSize.width * cropFrameSize.height
+            let fraction = frameArea > 0 ? cropped.width * cropped.height / frameArea : 1
+            sizeText = "≈ " + ByteCountFormatter.string(fromByteCount: Int64(estimate * fraction), countStyle: .file)
         } else {
             sizeText = "Size available after export"
         }
     }
 
     var canExport: Bool { !closed && !loading && !saving && tracks.contains { !$0.edit.retainedRanges.isEmpty } }
+    var canCrop: Bool { !closed && !loading && !saving && cropFrameSize.width >= 2 && cropFrameSize.height >= 2 }
+
+    func toggleCropEditing() {
+        guard cropEditing || canCrop else { return }
+        cropEditing.toggle()
+        if cropEditing, !additionalTracks.isEmpty, !timelinePrepared, canExport { seek(position) }
+    }
+
+    func setCrop(_ newCrop: VideoCrop?) {
+        guard canCrop, crop != newCrop else { return }
+        editSequence += 1
+        cropUndoHistory.append((editSequence, crop))
+        applyCrop(newCrop)
+    }
+
+    private func applyCrop(_ newCrop: VideoCrop?) {
+        crop = newCrop
+        invalidateExport()
+        updateSizeEstimate()
+    }
+
+    var canUndoEditorEdit: Bool {
+        activeTrack.canUndo || (!closed && !loading && !saving && !cropUndoHistory.isEmpty)
+    }
+
+    func undoEditorEdit() {
+        guard canUndoEditorEdit else { return }
+        let trackSequence = activeTrack.canUndo ? activeTrack.undoHistory.last?.sequence ?? 0 : 0
+        if let entry = cropUndoHistory.last, entry.sequence > trackSequence {
+            cropUndoHistory.removeLast()
+            applyCrop(entry.crop)
+        } else {
+            activeTrack.undoEdit()
+        }
+    }
 
     private func prepareExport() async throws -> URL {
         if let renderedURL { return renderedURL }
@@ -393,9 +451,9 @@ final class VideoEditorModel: ObservableObject {
                 else { self.exportSession = session }
             }
             if additionalTracks.isEmpty {
-                try await VideoEditorMedia.export(url: url, edit: edit, to: target, sessionReady: sessionReady)
+                try await VideoEditorMedia.export(url: url, edit: edit, crop: crop, to: target, sessionReady: sessionReady)
             } else {
-                try await VideoEditorMedia.export(tracks: mediaTracks, to: target, sessionReady: sessionReady)
+                try await VideoEditorMedia.export(tracks: mediaTracks, crop: crop, to: target, sessionReady: sessionReady)
             }
             guard !closed else { throw CancellationError() }
             let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
@@ -425,7 +483,8 @@ final class VideoEditorModel: ObservableObject {
         guard let before = pendingEdit else { return }
         pendingEdit = nil
         guard before.edit != edit else { return }
-        undoHistory.append(before)
+        session.editSequence += 1
+        undoHistory.append((session.editSequence, before))
         if let selectedSegment, !edit.retainedRanges.contains(selectedSegment) { self.selectedSegment = nil }
         changed(pausePlayback: pausePlayback)
     }
@@ -530,7 +589,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func undoEdit() {
-        guard canUndo, let before = undoHistory.popLast() else { return }
+        guard canUndo, let before = undoHistory.popLast()?.snapshot else { return }
         edit = before.edit
         selected = before.point
         selectedCut = before.cut
@@ -674,18 +733,6 @@ final class VideoEditorModel: ObservableObject {
     }
 }
 
-private struct EditorPlayer: NSViewRepresentable {
-    let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .none
-        view.videoGravity = .resizeAspect
-        view.player = player
-        return view
-    }
-    func updateNSView(_ view: AVPlayerView, context: Context) {}
-}
-
 private struct EditorTimeline: NSViewRepresentable, Animatable {
     @ObservedObject var model: VideoEditorModel
     nonisolated var curveExpansion: Double
@@ -729,9 +776,8 @@ struct VideoEditorView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         VSplitView {
-            EditorPlayer(player: model.player)
+            VideoCropPreview(model: model)
                 .frame(minHeight: 100, idealHeight: 280, maxHeight: .infinity)
-                .background(.black)
             VStack(spacing: 4) {
                 ZStack {
                     HStack(spacing: 6) {
@@ -801,14 +847,14 @@ struct VideoEditorView: View {
                     .help("Split the blue filmstrip at the playhead (C). Drag the handles apart to trim.")
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
-                    Button(action: model.activeTrack.undoEdit) {
+                    Button(action: model.undoEditorEdit) {
                         Image(systemName: "arrow.uturn.backward")
                     }
                     .keyboardShortcut("u", modifiers: [])
                     .accessibilityLabel("Undo edit")
-                    .help("Undo the latest edit, including splits, segment deletion, and trimming (U)")
+                    .help("Undo the latest crop or edit on the selected track (U)")
                     .modifier(EditorClickCursor())
-                    .disabled(!model.activeTrack.canUndo)
+                    .disabled(!model.canUndoEditorEdit)
                     Button(action: model.activeTrack.deleteSelectedSegment) {
                         Image(systemName: "trash")
                     }
@@ -827,6 +873,14 @@ struct VideoEditorView: View {
                         .disabled(model.saving)
                         .modifier(EditorClickCursor())
                     }
+                    Button(action: model.toggleCropEditing) {
+                        Label(model.cropEditing ? "Cropping" : "Crop", systemImage: model.crop == nil ? "crop" : "crop.rotate")
+                    }
+                    .keyboardShortcut("r", modifiers: [])
+                    .help("Crop the entire video (R)")
+                    .foregroundStyle(model.cropEditing ? Color.accentColor : Color.primary)
+                    .modifier(EditorClickCursor())
+                    .disabled(!model.canCrop && !model.cropEditing)
                     Spacer()
                     Button {
                         model.timelineZoom = 1
@@ -875,7 +929,9 @@ struct VideoEditorView: View {
                 .controlSize(.small)
                 .font(.system(size: 11))
                 .frame(minHeight: 160, idealHeight: 320, maxHeight: .infinity)
-        }.overlay { if model.loading { ProgressView("Loading recording…").padding().background(.regularMaterial) } }
+        }
+        .onExitCommand { if model.cropEditing { model.toggleCropEditing() } }
+        .overlay { if model.loading { ProgressView("Loading recording…").padding().background(.regularMaterial) } }
     }
 
     static func time(_ seconds: Double) -> String {

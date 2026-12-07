@@ -2,6 +2,25 @@ import AVFoundation
 
 @MainActor
 public enum VideoEditorMedia {
+    private struct FrameGeometry {
+        let bounds: CGRect
+        let uprightTransform: CGAffineTransform
+
+        @MainActor init(track: AVAssetTrack) async throws {
+            let size = try await track.load(.naturalSize)
+            let transform = try await track.load(.preferredTransform)
+            bounds = CGRect(origin: .zero, size: size).applying(transform)
+            uprightTransform = transform.concatenating(
+                CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY)
+            )
+        }
+    }
+
+    public static func frameSize(of asset: AVAsset) async throws -> CGSize {
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { return .zero }
+        return try await FrameGeometry(track: track).bounds.size
+    }
+
     public static func composition(url: URL, edit: VideoEdit, includeAudio: Bool = true) async throws -> AVMutableComposition {
         let asset = AVURLAsset(url: url)
         let composition = AVMutableComposition()
@@ -52,7 +71,7 @@ public enum VideoEditorMedia {
 
     /// Each retained segment stays at its timeline position; later rows appear
     /// above earlier rows when footage overlaps, while their audio is mixed.
-    public static func timeline(tracks: [VideoTrack]) async throws -> TimelineMedia {
+    public static func timeline(tracks: [VideoTrack], crop: VideoCrop? = nil) async throws -> TimelineMedia {
         let composition = AVMutableComposition()
         var layers: [(AVMutableCompositionTrack, CMTimeRange, CGAffineTransform)] = []
         var audioParameters: [AVAudioMixInputParameters] = []
@@ -73,18 +92,17 @@ public enum VideoEditorMedia {
                         preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
                     try target.insertTimeRange(clipRange, of: source, at: insertion)
                     if source.mediaType == .video {
-                        let size = try await source.load(.naturalSize)
-                        let transform = try await source.load(.preferredTransform)
-                        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+                        let geometry = try await FrameGeometry(track: source)
+                        let size = geometry.bounds.size
                         if !foundVideo {
-                            renderSize = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+                            renderSize = size
                             foundVideo = true
                         }
-                        let scale = min(renderSize.width / max(1, abs(bounds.width)), renderSize.height / max(1, abs(bounds.height)))
-                        let fitted = transform.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                        let scale = min(renderSize.width / max(1, size.width), renderSize.height / max(1, size.height))
+                        let fitted = geometry.uprightTransform
                             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
-                            .concatenating(CGAffineTransform(translationX: (renderSize.width - abs(bounds.width) * scale) / 2,
-                                                           y: (renderSize.height - abs(bounds.height) * scale) / 2))
+                            .concatenating(CGAffineTransform(translationX: (renderSize.width - size.width * scale) / 2,
+                                                           y: (renderSize.height - size.height * scale) / 2))
                         layers.append((target, CMTimeRange(start: insertion, duration: clip.duration), fitted))
                     } else if source.mediaType == .audio {
                         let parameters = AVMutableAudioMixInputParameters(track: target)
@@ -95,8 +113,10 @@ public enum VideoEditorMedia {
             }
         }
         guard foundVideo else { throw CocoaError(.fileReadCorruptFile) }
+        let frame = crop?.pixelRect(in: renderSize) ?? CGRect(origin: .zero, size: renderSize)
+        let offset = CGAffineTransform(translationX: -frame.minX, y: -frame.minY)
         let video = AVMutableVideoComposition()
-        video.renderSize = renderSize
+        video.renderSize = frame.size
         video.frameDuration = CMTime(value: 1, timescale: 30)
         let boundaries = Set(([0.0, composition.duration.seconds] + layers.flatMap { [$0.1.start.seconds, $0.1.end.seconds] })).sorted()
         video.instructions = zip(boundaries, boundaries.dropFirst()).compactMap { start, end in
@@ -109,7 +129,7 @@ public enum VideoEditorMedia {
                 $0.1.start.seconds < end - 0.000001 && $0.1.end.seconds > start + 0.000001
             }.map { track, _, transform in
                 let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
-                layer.setTransform(transform, at: instruction.timeRange.start)
+                layer.setTransform(transform.concatenating(offset), at: instruction.timeRange.start)
                 return layer
             }
             return instruction
@@ -119,9 +139,9 @@ public enum VideoEditorMedia {
         return TimelineMedia(composition: composition, videoComposition: video, audioMix: audio)
     }
 
-    public static func export(tracks: [VideoTrack], to destination: URL,
+    public static func export(tracks: [VideoTrack], crop: VideoCrop? = nil, to destination: URL,
                               sessionReady: (AVAssetExportSession) -> Void) async throws {
-        let media = try await timeline(tracks: tracks)
+        let media = try await timeline(tracks: tracks, crop: crop)
         guard let session = AVAssetExportSession(asset: media.composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -133,7 +153,7 @@ public enum VideoEditorMedia {
         try await session.export(to: destination, as: .mp4)
     }
 
-    public static func export(url: URL, edit: VideoEdit, to destination: URL,
+    public static func export(url: URL, edit: VideoEdit, crop: VideoCrop? = nil, to destination: URL,
                        sessionReady: (AVAssetExportSession) -> Void) async throws {
         let composition = try await composition(url: url, edit: edit, includeAudio: edit.effectiveAudioVolume > 0)
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
@@ -142,16 +162,16 @@ public enum VideoEditorMedia {
         guard let track = composition.tracks(withMediaType: .video).first else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let size = try await track.load(.naturalSize)
-        let transform = try await track.load(.preferredTransform)
-        let bounds = CGRect(origin: .zero, size: size).applying(transform)
+        let geometry = try await FrameGeometry(track: track)
+        let frame = crop?.pixelRect(in: geometry.bounds.size) ?? CGRect(origin: .zero, size: geometry.bounds.size)
         let videoComposition = AVMutableVideoComposition()
-        videoComposition.renderSize = CGSize(width: abs(bounds.width), height: abs(bounds.height))
+        videoComposition.renderSize = frame.size
         // Retimed tracks can imply hundreds of frames per second. Render to a
         // fixed cadence so ramps remain encodable even at the 10× limit.
         videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
         let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
-        layer.setTransform(transform.concatenating(CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY)), at: .zero)
+        let offset = CGAffineTransform(translationX: -frame.minX, y: -frame.minY)
+        layer.setTransform(geometry.uprightTransform.concatenating(offset), at: .zero)
         let instruction = AVMutableVideoCompositionInstruction()
         instruction.timeRange = CMTimeRange(start: .zero, duration: composition.duration)
         instruction.layerInstructions = [layer]

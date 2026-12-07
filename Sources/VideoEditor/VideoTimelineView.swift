@@ -132,7 +132,7 @@ final class VideoTimelineView: NSView {
         }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "d", "x": model.deleteSelectedSegment()
-        case "u": model.undoEdit()
+        case "u": model.session.undoEditorEdit()
         default: super.keyDown(with: event)
         }
     }

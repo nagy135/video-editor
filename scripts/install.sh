@@ -33,5 +33,12 @@ codesign --verify --strict "$staging_directory/Video Editor.app"
 if [ -e "$destination" ]; then mv "$destination" "$staging_directory/previous.app"; fi
 mv "$staging_directory/Video Editor.app" "$destination"
 codesign --verify --strict "$destination"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$destination"
+# ditto preserves the bundle's old modification date. Refresh it so app launchers
+# notice updated resources, including an icon added after the first installation.
+touch "$destination"
+lsregister='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+# Keep the development copy from competing with the installed app's identity.
+# Unregistering an already-unregistered build returns an error.
+"$lsregister" -u "$(pwd)/dist/Video Editor.app" >/dev/null 2>&1 || true
+"$lsregister" -f "$destination"
 printf '\nInstalled %s\n' "$destination"

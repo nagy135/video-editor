@@ -28,6 +28,8 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private let paths: [String]
     private var editors: [UUID: VideoEditor] = [:]
     private var welcome: WelcomeWindow?
+    private var hasFinishedLaunching = false
+    private var openPanel: NSOpenPanel?
     private var keyMonitor: Any?
     private var quitPanel: NSPanel?
     private lazy var quitShortcut = QuitShortcut(
@@ -75,15 +77,22 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if paths.isEmpty, editors.isEmpty { showWelcome() }
         else { paths.forEach { open(URL(fileURLWithPath: $0)) } }
+        hasFinishedLaunching = true
     }
 
     @objc private func openVideo() {
+        if let openPanel {
+            openPanel.makeKeyAndOrderFront(nil)
+            return
+        }
         let panel = NSOpenPanel()
+        openPanel = panel
         panel.allowedContentTypes = [.movie]
         panel.allowsMultipleSelection = true
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] response in
             guard let self else { return }
+            self.openPanel = nil
             if response == .OK { panel.urls.forEach { self.open($0) } }
         }
     }
@@ -127,7 +136,30 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        restoreWindow()
         return false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        restoreWindow()
+    }
+
+    private func restoreWindow() {
+        // Activation can arrive while launch or an editor's construction is in progress.
+        guard hasFinishedLaunching, quitPanel == nil else { return }
+        if let openPanel {
+            openPanel.makeKeyAndOrderFront(nil)
+            return
+        }
+        let windows = editors.values.compactMap(\.window)
+        if let window = NSApp.orderedWindows.first(where: { candidate in
+            windows.contains(where: { $0 === candidate })
+        }) ?? windows.first {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            showWelcome()
+        }
     }
 
     private func showQuitPrompt() {

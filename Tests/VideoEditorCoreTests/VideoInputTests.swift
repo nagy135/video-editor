@@ -10,7 +10,7 @@ import Testing
     #expect(VideoInput.paths(from: "https://example.com/video.mp4\nrandom clipboard text").isEmpty)
 }
 
-@Test func videoImportRejectsMissingFilesFoldersAndNonVideoFiles() throws {
+@Test func mediaImportAcceptsAudioAndVideoAndRejectsOtherFiles() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -20,9 +20,14 @@ import Testing
     try Data().write(to: video)
     try Data().write(to: text)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-    #expect(VideoInput.isVideo(video))
-    #expect(!VideoInput.isVideo(text))
-    #expect(!VideoInput.isVideo(folder))
-    #expect(!VideoInput.isVideo(directory.appendingPathComponent("missing.mp4")))
-    #expect(!VideoInput.isVideo(URL(string: "https://example.com/video.mp4")!))
+    #expect(VideoInput.isMedia(video))
+    for ext in ["mp3", "M4A", "wav", "aiff"] {
+        let audio = directory.appendingPathComponent("audio clip." + ext)
+        try Data().write(to: audio)
+        #expect(VideoInput.isMedia(audio))
+    }
+    #expect(!VideoInput.isMedia(text))
+    #expect(!VideoInput.isMedia(folder))
+    #expect(!VideoInput.isMedia(directory.appendingPathComponent("missing.mp4")))
+    #expect(!VideoInput.isMedia(URL(string: "https://example.com/video.mp4")!))
 }

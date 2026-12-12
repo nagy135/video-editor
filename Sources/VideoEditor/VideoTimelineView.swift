@@ -109,8 +109,15 @@ final class VideoTimelineView: NSView {
     }
 
     private var graph: NSRect { NSRect(x: 38, y: 8 - 100 * (1 - curveExpansion), width: max(1, bounds.width - 54), height: 88) }
-    private var audio: NSRect { NSRect(x: graph.minX, y: 18 + 100 * curveExpansion, width: graph.width, height: 24) }
-    private var strip: NSRect { NSRect(x: graph.minX, y: audio.maxY + 4 - (model.showWaveform ? 0 : 24), width: graph.width, height: 30) }
+    private var audio: NSRect {
+        let top = 18 + 100 * curveExpansion
+        return NSRect(x: graph.minX, y: top, width: graph.width,
+                      height: model.isAudioOnly ? max(1, bounds.height - top - 8) : 24)
+    }
+    private var strip: NSRect {
+        if model.isAudioOnly { return audio }
+        return NSRect(x: graph.minX, y: audio.maxY + 4 - (model.showWaveform ? 0 : 24), width: graph.width, height: 30)
+    }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -152,8 +159,8 @@ final class VideoTimelineView: NSView {
         joinButton.imagePosition = .imageOnly
         joinButton.bezelStyle = .rounded
         joinButton.controlSize = .small
-        joinButton.setAccessibilityLabel("Restore footage and join segments")
-        joinButton.toolTip = "Restore removed footage and join surrounding segments (U undoes)"
+        joinButton.setAccessibilityLabel("Restore and join segments")
+        joinButton.toolTip = "Restore the gap and join surrounding segments (U undoes)"
         joinButton.target = self
         joinButton.action = #selector(joinSelectedGap)
         joinButton.isHidden = true
@@ -186,7 +193,7 @@ final class VideoTimelineView: NSView {
             .sink { [weak self] in
                 MainActor.assumeIsolated { self?.refreshViewport() }
             }
-        toolTip = "Click or drag the audio waveform to scrub to speech. Scroll to move through tracks. Control-scroll or pinch to zoom all timelines; Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×. Drag filmstrip ends to trim; drag inside to scrub. Press C to split the blue filmstrip. Drag the left handle left or the right handle right to trim away from the split; Drag empty filmstrip space to create a segment. Click a gap for its join button to restore footage. Click a segment to select it; D or X deletes it. U undoes the latest edit."
+        toolTip = "Drag to scrub or drag the ends to trim. Press C to split, then drag the handles apart to remove a section. Click a segment and press D or X to delete it. Drag in a gap to restore a segment or click the join button to restore the gap. Press U to undo. Control-scroll or pinch to zoom, Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×."
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -361,7 +368,7 @@ final class VideoTimelineView: NSView {
             }
             return nil // Empty graph space creates a point.
         }
-        if model.showWaveform, audio.contains(p) { return .scrub }
+        if !model.isAudioOnly, model.showWaveform, audio.contains(p) { return .scrub }
         guard p.y >= strip.minY - 4, p.y <= strip.maxY + 4 else { return nil }
         for (cut, left) in visibleCutHandles {
             if cutHandle(cut, left: left).contains(p) { return left ? .cutStart(cut.id) : .cutEnd(cut.id) }
@@ -440,19 +447,7 @@ final class VideoTimelineView: NSView {
         if model.showWaveform { drawAudio() }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: strip.insetBy(dx: -6, dy: -4)).addClip()
-        NSColor.tertiaryLabelColor.setFill()
-        strip.fill()
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: strip).addClip()
-        for (index, image) in model.thumbnails.enumerated() {
-            let width = graph.width * timeZoom * model.edit.duration / max(0.001, model.timelineDuration) / 12
-            image.draw(in: NSRect(x: x(model.edit.duration * Double(index) / 12), y: strip.minY, width: width + 1, height: strip.height),
-                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        NSColor.black.withAlphaComponent(0.65).setFill()
-        NSRect(x: strip.minX, y: strip.minY, width: max(0, min(strip.width, x(model.edit.start) - strip.minX)), height: strip.height).fill()
-        NSRect(x: max(strip.minX, x(model.edit.end)), y: strip.minY, width: max(0, strip.maxX - max(strip.minX, x(model.edit.end))), height: strip.height).fill()
+        if !model.isAudioOnly { drawFilmstrip() }
         // Outline each remaining piece of the original blue bar separately.
         // A fresh zero-width cut is a visible seam, not an excluded range.
         for range in model.edit.retainedRanges {
@@ -463,7 +458,7 @@ final class VideoTimelineView: NSView {
             border.lineWidth = 2
             border.stroke()
         }
-        for cut in model.edit.cuts {
+        for cut in model.edit.cuts where !model.isAudioOnly || cut.start == cut.end {
             let gap = NSRect(x: x(cut.start) - 1, y: strip.minY - 3,
                              width: max(2, x(cut.end) - x(cut.start) + 2), height: strip.height + 6)
             NSColor.windowBackgroundColor.setFill()
@@ -504,10 +499,15 @@ final class VideoTimelineView: NSView {
         NSGraphicsContext.restoreGraphicsState()
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: NSRect(x: graph.minX, y: 8, width: graph.width, height: strip.maxY - 8 + 3)).addClip()
-        NSColor.labelColor.setStroke()
         let playhead = NSBezierPath()
         playhead.move(to: NSPoint(x: x(model.position), y: 8))
         playhead.line(to: NSPoint(x: x(model.position), y: strip.maxY + 3))
+        if model.isAudioOnly {
+            NSColor.windowBackgroundColor.withAlphaComponent(0.75).setStroke()
+            playhead.lineWidth = 3
+            playhead.stroke()
+        }
+        NSColor.labelColor.setStroke()
         playhead.lineWidth = 1
         playhead.stroke()
         NSGraphicsContext.restoreGraphicsState()
@@ -516,6 +516,22 @@ final class VideoTimelineView: NSView {
             let text = String(format: visibleDuration < 5 ? "%.2fs" : "%.1fs", t)
             text.draw(at: NSPoint(x: min(graph.maxX - 30, x(t)), y: 1 + 100 * curveExpansion), withAttributes: labelAttributes)
         }
+    }
+
+    private func drawFilmstrip() {
+        NSColor.tertiaryLabelColor.setFill()
+        strip.fill()
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath(rect: strip).addClip()
+        for (index, image) in model.thumbnails.enumerated() {
+            let width = graph.width * timeZoom * model.edit.duration / max(0.001, model.timelineDuration) / 12
+            image.draw(in: NSRect(x: x(model.edit.duration * Double(index) / 12), y: strip.minY, width: width + 1, height: strip.height),
+                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor.black.withAlphaComponent(0.65).setFill()
+        NSRect(x: strip.minX, y: strip.minY, width: max(0, min(strip.width, x(model.edit.start) - strip.minX)), height: strip.height).fill()
+        NSRect(x: max(strip.minX, x(model.edit.end)), y: strip.minY, width: max(0, strip.maxX - max(strip.minX, x(model.edit.end))), height: strip.height).fill()
     }
 
     private func drawSpeedGraph() {
@@ -572,16 +588,23 @@ final class VideoTimelineView: NSView {
         NSColor.separatorColor.setFill()
         NSRect(x: audio.minX, y: audio.midY, width: audio.width, height: 0.5).fill()
         let bars = NSBezierPath()
-        for pixel in 0..<Int(audio.width) {
+        let sourceWidth = min(audio.width, max(0, x(model.edit.duration) - audio.minX))
+        for pixel in 0..<Int(sourceWidth) {
             let start = max(0, Int(time(audio.minX + Double(pixel)) / waveform.interval))
             let end = min(waveform.peaks.count, max(start + 1, Int(ceil(time(audio.minX + Double(pixel + 1)) / waveform.interval))))
             guard start < end else { continue }
             let peak = waveform.peaks[start..<end].max() ?? 0
-            let height = max(0.5, Double(sqrt(peak)) * (audio.height - 8))
+            // Keep quiet speech visible while leaving a thin, continuous line through silence.
+            let amplitude = model.isAudioOnly ? (peak + sqrt(peak)) / 2 : sqrt(peak)
+            let height = max(model.isAudioOnly ? 1.5 : 0.5, Double(amplitude) * (audio.height - 8))
             bars.appendRect(NSRect(x: audio.minX + Double(pixel), y: audio.midY - height / 2, width: 1, height: height))
         }
-        NSColor.systemTeal.setFill()
+        NSColor.systemTeal.withAlphaComponent(model.isAudioOnly ? 0.8 : 1).setFill()
         bars.fill()
+        if model.isAudioOnly {
+            NSColor.controlBackgroundColor.withAlphaComponent(0.35).setFill()
+            NSRect(x: audio.minX, y: audio.midY - 0.25, width: sourceWidth, height: 0.5).fill()
+        }
         NSColor.windowBackgroundColor.withAlphaComponent(0.7).setFill()
         for range in [0..<model.edit.start, model.edit.end..<model.edit.duration] + model.edit.cuts.map({ $0.start..<$0.end }) {
             NSRect(x: x(range.lowerBound), y: audio.minY, width: x(range.upperBound) - x(range.lowerBound), height: audio.height).fill()

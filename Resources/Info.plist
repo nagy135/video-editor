@@ -10,10 +10,10 @@
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleDocumentTypes</key>
     <array><dict>
-        <key>CFBundleTypeName</key><string>Video</string>
+        <key>CFBundleTypeName</key><string>Video or Audio</string>
         <key>CFBundleTypeRole</key><string>Editor</string>
         <key>LSHandlerRank</key><string>Alternate</string>
-        <key>LSItemContentTypes</key><array><string>public.movie</string></array>
+        <key>LSItemContentTypes</key><array><string>public.movie</string><string>public.audio</string></array>
     </dict></array>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.2.0</string>

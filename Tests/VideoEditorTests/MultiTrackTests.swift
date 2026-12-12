@@ -16,7 +16,7 @@ struct MultiTrackTests {
         #expect(model.tracks.count == 2)
         let second = try #require(model.additionalTracks.first)
         let overlapping = try await VideoEditorMedia.timeline(tracks: model.mediaTracks)
-        let instruction = try #require(overlapping.videoComposition.instructions.first as? AVVideoCompositionInstruction)
+        let instruction = try #require(overlapping.videoComposition?.instructions.first as? AVVideoCompositionInstruction)
         #expect(instruction.layerInstructions.count == 2)
         #expect(instruction.layerInstructions.first?.trackID == overlapping.composition.tracks(withMediaType: .video).last?.trackID)
         #expect(overlapping.composition.tracks(withMediaType: .audio).isEmpty)
@@ -33,8 +33,8 @@ struct MultiTrackTests {
         let media = try await VideoEditorMedia.timeline(tracks: model.mediaTracks)
         #expect(media.composition.tracks(withMediaType: .video).count == 2)
         #expect(abs(media.composition.duration.seconds - 5) < 0.01)
-        #expect(media.videoComposition.instructions.count == 3)
-        let gap = media.videoComposition.instructions[1] as? AVVideoCompositionInstruction
+        #expect(media.videoComposition?.instructions.count == 3)
+        let gap = media.videoComposition?.instructions[1] as? AVVideoCompositionInstruction
         #expect(gap?.layerInstructions.isEmpty == true)
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent("multitrack-\(UUID()).mp4")
         defer { try? FileManager.default.removeItem(at: destination) }

@@ -16,11 +16,13 @@ public enum VideoInput {
         }
     }
 
-    public static func isVideo(_ url: URL) -> Bool {
+    public static let contentTypes: [UTType] = [.movie, .audio]
+
+    public static func isMedia(_ url: URL) -> Bool {
         guard url.isFileURL,
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey]),
               values.isRegularFile == true else { return false }
-        return values.contentType?.conforms(to: .movie) == true
-            || UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true
+        let type = UTType(filenameExtension: url.pathExtension)
+        return contentTypes.contains { values.contentType?.conforms(to: $0) == true || type?.conforms(to: $0) == true }
     }
 }

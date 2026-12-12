@@ -7,12 +7,12 @@ struct VideoEditorApp {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments == ["--help"] || arguments == ["-h"] {
-            print("Usage: VideoEditor [--edit-video] [video-path ...]\nWithout a path, opens the drop/open/paste window.")
+            print("Usage: VideoEditor [--edit-video] [media-path ...]\nWithout a path, opens the drop/open/paste window.")
             return
         }
         let paths = arguments.first == "--edit-video" ? Array(arguments.dropFirst()) : arguments
         if arguments.first == "--edit-video", paths.isEmpty {
-            FileHandle.standardError.write(Data("--edit-video requires a video path\n".utf8))
+            FileHandle.standardError.write(Data("--edit-video requires a video or audio path\n".utf8))
             exit(2)
         }
         let app = NSApplication.shared
@@ -49,7 +49,7 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         menu.addItem(application)
         let file = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
-        let openItem = fileMenu.addItem(withTitle: "Open…", action: #selector(openVideo), keyEquivalent: "o")
+        let openItem = fileMenu.addItem(withTitle: "Open…", action: #selector(openMedia), keyEquivalent: "o")
         openItem.target = self
         fileMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         file.submenu = fileMenu
@@ -80,14 +80,14 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         hasFinishedLaunching = true
     }
 
-    @objc private func openVideo() {
+    @objc private func openMedia() {
         if let openPanel {
             openPanel.makeKeyAndOrderFront(nil)
             return
         }
         let panel = NSOpenPanel()
         openPanel = panel
-        panel.allowedContentTypes = [.movie]
+        panel.allowedContentTypes = VideoInput.contentTypes
         panel.allowsMultipleSelection = true
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] response in
@@ -108,7 +108,7 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func showWelcome() {
         if welcome == nil {
-            welcome = WelcomeWindow(onOpen: { [weak self] in self?.openVideo() }, onImport: { [weak self] urls in
+            welcome = WelcomeWindow(onOpen: { [weak self] in self?.openMedia() }, onImport: { [weak self] urls in
                 urls.forEach { self?.open($0) }
             })
         }
@@ -119,18 +119,18 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let board = NSPasteboard.general
         let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
         let urls = files.isEmpty ? VideoInput.paths(from: board.string(forType: .string) ?? "") : files
-        guard !urls.isEmpty, urls.allSatisfy(VideoInput.isVideo) else {
-            if let welcome, welcome.window?.isVisible == true { welcome.pasteVideo() }
+        guard !urls.isEmpty, urls.allSatisfy(VideoInput.isMedia) else {
+            if let welcome, welcome.window?.isVisible == true { welcome.pasteMedia() }
             else { NSSound.beep() }
             return
         }
         if let editor = editors.values.first(where: { $0.window === NSApp.keyWindow }) {
-            editor.addVideos(urls)
+            editor.addMedia(urls)
         } else {
             let first = urls[0]
             open(first)
             if let editor = editors.values.first(where: { $0.window === NSApp.keyWindow }), urls.count > 1 {
-                editor.addVideos(Array(urls.dropFirst()))
+                editor.addMedia(Array(urls.dropFirst()))
             }
         }
     }

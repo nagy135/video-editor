@@ -1,6 +1,6 @@
 # Video Editor
 
-A native macOS video editor with multiple video/audio tracks, for trimming the start/end of a clip and creating smooth playback-speed curves from **1× to 10×**. Includes a player, immediate scrubbing, live edited duration, an audio waveform for finding speech, and an instant estimated output size. Original files are preserved.
+A native macOS editor for video and audio files with multiple tracks, for trimming the start/end of a clip and creating smooth playback-speed curves from **1× to 10×**. Includes a player, immediate scrubbing, live edited duration, an audio waveform for finding speech, and an instant estimated output size. Original files are preserved.
 
 Requires macOS 15+ and Xcode 16+ / Swift 6+. Uses AppKit, SwiftUI, and AVFoundation; no third-party runtime dependencies.
 
@@ -14,19 +14,28 @@ cd video-editor
 
 This builds and installs `/Applications/Video Editor.app` with its own filmstrip-and-speed-curve icon. It does not launch the app. Close the editor before updating. Local builds are ad-hoc signed by default; set `SIGNING_IDENTITY` to use an existing certificate. Downloaded builds may need Developer ID signing and notarization for distribution; building locally is supported.
 
-## Open a video
+## Open a video or audio file
 
 ```sh
 "/Applications/Video Editor.app/Contents/MacOS/VideoEditor" "/path/to/video.mp4"
+"/Applications/Video Editor.app/Contents/MacOS/VideoEditor" "/path/to/song.mp3"
 ```
 
-A bare path is the normal command-line interface. `--edit-video /path/to/video.mp4` also works. Multiple paths open multiple windows. Launching the app from Applications or running it without arguments opens a start window: drop a video anywhere in it, click **Open Video…** (or the background) for the Finder picker, or click **Paste** / press ⌘V. Paste accepts videos copied in Finder, local file paths (including spaces and `~`), and `file://` URLs. The app also appears in Finder’s **Open With** menu for videos. Closing an editor leaves the app running. Returning to the app restores the open file picker or an editor window, and otherwise shows the start window. Use ⌘O to open another clip and ⌘W to close a window. Press Q to show “Press Q again to discard and quit”; press Q again to quit or Esc to cancel. A quick QQ quits directly without flashing the prompt. ⌘Q also quits.
+A bare path is the normal command-line interface. `--edit-video /path/to/video.mp4` also works. Multiple paths open multiple windows. Launching the app from Applications or running it without arguments opens a start window: drop a video or audio file anywhere in it, click **Open File…** (or the background) for the Finder picker, or click **Paste** / press ⌘V. Paste accepts media files copied in Finder, local file paths (including spaces and `~`), and `file://` URLs. The app also appears in Finder’s **Open With** menu for videos and audio files. Closing an editor leaves the app running. Returning to the app restores the open file picker or an editor window, and otherwise shows the start window. Use ⌘O to open another clip and ⌘W to close a window. Press Q to show “Press Q again to discard and quit”; press Q again to quit or Esc to cancel. A quick QQ quits directly without flashing the prompt. ⌘Q also quits.
 
 Other apps can locate bundle identifier `com.nagy135.video-editor` with `NSWorkspace` and launch it using `NSWorkspace.OpenConfiguration.arguments = [video.path]`. Use `createsNewApplicationInstance = true` to pass new command-line arguments even when an editor is already open. [Mac Screen Recorder](https://github.com/nagy135/mac-screen-recorder) uses this interface for its ⌘⌥⇧T shortcut.
 
+## Audio-only editing
+
+Open an MP3, M4A, WAV, or another audio file supported by AVFoundation. The waveform fills the timeline and sound starts on. The video preview, filmstrip, crop controls, and waveform toggle are hidden.
+
+Drag the waveform edges to trim or click inside to move the playhead. Press **C** to split, then drag the handles apart or select a piece and press **D** to delete it. Press **U** to undo and **Space** to play. Zoom, speed curves, volume, and multiple tracks work as in video edits.
+
+Save and quick export create **M4A (AAC)** files and preserve the original. If every audio track is muted, unmute one to export. Pasting a video adds a video track and brings back the preview and crop controls. Edits with video segments export as MP4.
+
 ## Editing
 
-- Paste (⌘V) while an editor is active to add another video as a new track, including another copy of the same file. **Add Track** at the bottom creates an empty track using the selected row's source video. Drag across empty filmstrip space to create a segment there; drag backward or forward, and press U to undo. Each row has independent cuts, speed, audio volume, and undo history. Click a row or segment to target the editing toolbar.
+- Paste (⌘V) while an editor is active to add another video or audio file as a new track, including another copy of the same file. **Add Track** at the bottom creates an empty track using the selected row's source file. Drag across empty timeline space to create a segment there; drag backward or forward, and press U to undo. Each row has independent cuts, speed, audio volume, and undo history. Click a row or segment to target the editing toolbar.
 - Zooming or panning any row updates every track together, including rows with shorter clips. Drag the divider below the video to resize the preview and make room for tracks. Track-list scrollbars fade when idle; horizontal timeline scrollbars appear on hover when zoomed. In a multi-track edit, removed footage leaves gaps in the shared timeline; overlapping footage is marked red on both rows. Later rows appear above earlier rows during overlaps, and unmuted audio is mixed. Empty timeline regions render black. A single-track edit continues to close gaps during playback and export.
 
 - Drag either filmstrip handle to trim. Drag inside the filmstrip to scrub the preview.
@@ -36,12 +45,12 @@ Other apps can locate bundle identifier `com.nagy135.video-editor` with `NSWorks
 - Control-scroll or pinch over any row to zoom the shared timeline around the pointer. The selected speed is shown to three decimal places.
 - Normal scrolling moves through the track section. Shift-scroll pans every timeline together; Control-scroll zooms, including over the speed graph. The reset-zoom icon restores both views without changing edits; the reset-edits icon clears trimming, speed points, and cuts.
 - Click the centered play/pause icon or press Space to preview continuously across splits and trimmed gaps. The smaller button to its left starts playback from the first remaining frame. Playback stops at the end of the whole edit. Preview uses a continuous composition with gaps already removed, so crossing a cut does not issue a seek. The time readout shows source position / edited duration. The right readout shows an approximate file size immediately, then the exact size after export.
-- Use the bottom-right **folder** button to export beside the original, reveal the video in Finder, and close the editor. The **clipboard** button copies the exported video file for pasting into other apps and closes the editor. Both create a lasting `-edited.mp4` file beside the original, adding a number if that name is taken.
+- Use the bottom-right **folder** button to export beside the original, reveal the file in Finder, and close the editor. The **clipboard** button copies the exported file for pasting into other apps and closes the editor. Both create a lasting `-edited.mp4` or `-edited.m4a` file beside the original, adding a number if that name is taken.
 - Each row’s **1×–10× speed curve** starts folded; use its **Speed** button to show or hide it. Use the **Audio** chevron beside the track name to fold or unfold that row’s teal audio waveform. The waveform appears above its filmstrip and shows louder sections and pauses. Click or drag it to scrub; it stays aligned with the video when zooming or panning. Removed sections are dimmed. Clips without audio show “No audio”.
-- Audio starts muted, with only a small speaker icon to the left of the audio track. Click to unmute, then hover over the icon to reveal a volume slider over the waveform. Moving away hides the slider without reserving timeline space. Click the icon again to mute; unmuting restores the previous level. Changes apply to playback and to saved/exported videos. Multi-track audio changes pause playback so the updated mix is used on the next play. Fully muted exports contain no audio track. Volume changes share the U undo history.
-- Click **Save…** or press ⌘S to choose a new save location and keep editing. Save renders the current edit to MP4; the original recording cannot be overwritten. Closing an edit without exporting or saving keeps the original video and discards the edit.
+- Video tracks start muted, with only a small speaker icon to the left of the audio track. Click to unmute, then hover over the icon to reveal a volume slider over the waveform. Moving away hides the slider without reserving timeline space. Click the icon again to mute; unmuting restores the previous level. Changes apply to playback and to saved/exported videos. Multi-track audio changes pause playback so the updated mix is used on the next play. Fully muted video exports contain no audio track. Volume changes share the U undo history.
+- Click **Save…** or press ⌘S to choose a new save location and keep editing. Save renders the current edit to MP4 or M4A and protects the original recording from being overwritten. Closing an edit without exporting or saving keeps the original file and discards the edit.
 
-Exports render at 30 fps. Audio follows speed, including pitch changes. Smoothstep interpolation joins speed points without overshoot; duration and export share the same 100 ms source slices with constant-rate coalescing. Video is rendered only when saving or exporting, so size estimation never blocks these actions. Zoom only changes the view.
+Video exports render at 30 fps. Audio follows speed, including pitch changes. Smoothstep interpolation joins speed points without overshoot; duration and export share the same 100 ms source slices with constant-rate coalescing. Video is rendered only when saving or exporting, so size estimation never blocks these actions. Zoom only changes the view.
 
 ## Develop and verify
 
@@ -52,6 +61,6 @@ swift test
 ./scripts/test-video-editor.sh
 ```
 
-The last command requires ffmpeg only to generate test fixtures. It exercises video with audio, silent video, and delayed audio, each at 1×, constant 10×, a smooth speed ramp, and a ramp with overlapping cuts. Checks cover duration, decodable frames, track counts, and preservation of source bytes. Playback tests additionally check continuous cut joins without player time jumps, restart, and paused scrubbing. Quit-shortcut tests cover confirmation, cancellation, and quick QQ. The media and playback tests are skipped by `swift test` unless `VIDEO_EDITOR_TEST_FIXTURE` points to a six-second 640×360 fixture.
+The last command requires ffmpeg only to generate test fixtures. It tests MP3 waveform editing, playback, M4A export, and mixing audio with video. It also exercises video with audio, silent video, and delayed audio, each at 1×, constant 10×, a smooth speed ramp, and a ramp with overlapping cuts. Checks cover duration, decodable frames, track counts, and preservation of source bytes. Playback tests additionally check continuous cut joins without player time jumps, restart, and paused scrubbing. Quit-shortcut tests cover confirmation, cancellation, and quick QQ. The video tests use `VIDEO_EDITOR_TEST_FIXTURE` for a six-second 640×360 fixture. Audio editing tests also use `AUDIO_EDITOR_TEST_FIXTURE` for a six-second MP3. The script sets both variables.
 
 GitHub Actions tests and builds the app on macOS, then uploads a zipped app artifact. The package has a UI executable (`VideoEditor`) and a media/model library (`VideoEditorCore`).

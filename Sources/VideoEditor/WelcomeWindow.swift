@@ -23,7 +23,7 @@ final class WelcomeWindow: NSWindowController {
         window?.makeFirstResponder(landing)
         NSApp.activate(ignoringOtherApps: true)
     }
-    func pasteVideo() { landing.paste(nil) }
+    func pasteMedia() { landing.paste(nil) }
 }
 
 @MainActor
@@ -44,7 +44,7 @@ private final class WelcomeView: NSView {
         self.onImport = onImport
         super.init(frame: .zero)
         registerForDraggedTypes([.fileURL, .URL, .string])
-        setAccessibilityLabel("Open a video by dropping a file, opening a file picker, or pasting a file or path")
+        setAccessibilityLabel("Open a video or audio file by dropping a file, opening a file picker, or pasting a file or path")
 
         let icon = NSImageView()
         icon.image = NSImage(named: NSImage.applicationIconName)
@@ -52,12 +52,12 @@ private final class WelcomeView: NSView {
         icon.setAccessibilityLabel("Video Editor")
         icon.widthAnchor.constraint(equalToConstant: 80).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 80).isActive = true
-        let heading = NSTextField(labelWithString: "Drop a video")
+        let heading = NSTextField(labelWithString: "Drop a video or audio file")
         heading.font = .systemFont(ofSize: 26, weight: .semibold)
         let hint = NSTextField(labelWithString: "or open a file or paste with ⌘V")
         hint.textColor = .secondaryLabelColor
         hint.font = .systemFont(ofSize: 13)
-        let open = WelcomeButton(title: "Open Video…", target: self, action: #selector(openVideo))
+        let open = WelcomeButton(title: "Open File…", target: self, action: #selector(openMedia))
         open.bezelStyle = .rounded
         open.controlSize = .large
         let paste = WelcomeButton(title: "Paste", target: self, action: #selector(paste(_:)))
@@ -100,9 +100,9 @@ private final class WelcomeView: NSView {
         border.stroke()
     }
 
-    @objc private func openVideo() { onOpen() }
+    @objc private func openMedia() { onOpen() }
     override func mouseDown(with event: NSEvent) { onOpen() }
-    @objc func paste(_ sender: Any?) { importVideos(from: .general) }
+    @objc func paste(_ sender: Any?) { importMedia(from: .general) }
 
     private func urls(from board: NSPasteboard) -> [URL] {
         let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
@@ -111,24 +111,23 @@ private final class WelcomeView: NSView {
         return VideoInput.paths(from: text)
     }
 
-    private func importVideos(from board: NSPasteboard) {
+    private func importMedia(from board: NSPasteboard) {
         let files = urls(from: board)
         guard !files.isEmpty else {
-            message.stringValue = "Copy a video in Finder, a local path, or a file:// URL."
+            message.stringValue = "Copy a video or audio file in Finder, a local path, or a file:// URL."
             return
         }
-        let videos = files.filter(VideoInput.isVideo)
-        guard videos.count == files.count else {
-            message.stringValue = "Choose an existing video file, such as MP4, MOV, or M4V."
+        guard files.allSatisfy(VideoInput.isMedia) else {
+            message.stringValue = "Choose a video or audio file such as MP4, MOV, MP3, or M4A."
             return
         }
         message.stringValue = ""
-        onImport(videos)
+        onImport(files)
     }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         let files = urls(from: sender.draggingPasteboard)
-        highlighted = !files.isEmpty && files.allSatisfy(VideoInput.isVideo)
+        highlighted = !files.isEmpty && files.allSatisfy(VideoInput.isMedia)
         return highlighted ? .copy : []
     }
     override func draggingExited(_ sender: (any NSDraggingInfo)?) { highlighted = false }
@@ -136,8 +135,8 @@ private final class WelcomeView: NSView {
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         highlighted = false
         let files = urls(from: sender.draggingPasteboard)
-        guard !files.isEmpty, files.allSatisfy(VideoInput.isVideo) else { return false }
-        importVideos(from: sender.draggingPasteboard)
+        guard !files.isEmpty, files.allSatisfy(VideoInput.isMedia) else { return false }
+        importMedia(from: sender.draggingPasteboard)
         return true
     }
     override func concludeDragOperation(_ sender: (any NSDraggingInfo)?) { highlighted = false }

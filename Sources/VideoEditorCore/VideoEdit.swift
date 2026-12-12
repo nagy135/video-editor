@@ -46,7 +46,8 @@ public struct VideoEdit: Equatable, Sendable {
     public var audioMuted = true
     public var effectiveAudioVolume: Float { audioMuted ? 0 : min(1, max(0, audioVolume)) }
 
-    public init(duration: Double) {
+    public init(duration: Double, audioMuted: Bool = true) {
+        self.audioMuted = audioMuted
         self.duration = max(0, duration)
         start = 0
         end = max(0, duration)

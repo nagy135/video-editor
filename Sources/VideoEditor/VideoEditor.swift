@@ -2,6 +2,7 @@ import AppKit
 import AVKit
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 import VideoEditorCore
 
 @MainActor
@@ -13,11 +14,13 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
     init(url: URL, onClose: @escaping () -> Void) {
         model = VideoEditorModel(url: url)
         self.onClose = onClose
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 680),
+        // The extension only hints at initial window size. The asset's tracks decide the editor mode.
+        let audioFile = UTType(filenameExtension: url.pathExtension)?.conforms(to: .audio) == true
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: audioFile ? 420 : 680),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = "Video Editor — \(url.lastPathComponent)"
-        window.minSize = NSSize(width: 760, height: 420)
+        window.minSize = NSSize(width: 760, height: audioFile ? 280 : 420)
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.contentView = NSHostingView(rootView: VideoEditorView(model: model, onFinish: { [weak self] in
@@ -31,7 +34,7 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
         loadTask = Task { await model.load() }
     }
 
-    func addVideos(_ urls: [URL]) {
+    func addMedia(_ urls: [URL]) {
         Task { [weak self] in
             guard let self else { return }
             await loadTask?.value
@@ -56,6 +59,13 @@ final class VideoEditorModel: ObservableObject {
     @Published var timelineZoom = 1.0
     @Published var timelineStart = 0.0
     private var timelinePrepared = false
+    @Published private(set) var isAudioOnly = false
+    var audioOnlySession: Bool { tracks.allSatisfy(\.isAudioOnly) }
+    var audioOnlyOutput: Bool { outputTracks.allSatisfy(\.isAudioOnly) }
+    private var outputExtension: String { audioOnlyOutput ? "m4a" : "mp4" }
+    private var outputTracks: [VideoEditorModel] {
+        tracks.filter { (!$0.isAudioOnly || $0.edit.effectiveAudioVolume > 0) && !$0.edit.retainedRanges.isEmpty }
+    }
     private var videoFrameSize = CGSize.zero
     @Published private(set) var cropFrameSize = CGSize.zero
     @Published private(set) var crop: VideoCrop?
@@ -82,11 +92,13 @@ final class VideoEditorModel: ObservableObject {
         guard !closed, !saving else { track.close(); return }
         guard !track.loading, track.error == nil else { error = track.error; track.close(); return }
         if empty { track.edit.cuts = [VideoCut(start: 0, end: track.edit.duration)] }
+        let addingFirstVideo = audioOnlySession && !track.isAudioOnly
         track.parent = self
         additionalTracks.append(track)
         trackSubscriptions.append(track.objectWillChange.sink { [weak self] in self?.objectWillChange.send() })
         activeTrackID = track.id
         changed()
+        if addingFirstVideo { seek(position) }
     }
 
     func addEmptyTrack() {
@@ -175,9 +187,13 @@ final class VideoEditorModel: ObservableObject {
             let duration = try await asset.load(.duration).seconds
             guard duration.isFinite, duration > 0 else { throw CocoaError(.fileReadCorruptFile) }
             let size = try await VideoEditorMedia.frameSize(of: asset)
+            if size == .zero, try await asset.loadTracks(withMediaType: .audio).isEmpty {
+                throw CocoaError(.fileReadCorruptFile)
+            }
             guard !closed else { return }
+            isAudioOnly = size == .zero
             videoFrameSize = size
-            edit = VideoEdit(duration: duration)
+            edit = VideoEdit(duration: duration, audioMuted: !isAudioOnly)
             let item = AVPlayerItem(asset: asset)
             sourceItem = item
             installPlayerItem(item, edit: nil)
@@ -199,6 +215,7 @@ final class VideoEditorModel: ObservableObject {
                     self.waveformStatus = "Audio waveform unavailable"
                 }
             }
+            guard !isAudioOnly else { return }
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 180, height: 100)
@@ -324,6 +341,7 @@ final class VideoEditorModel: ObservableObject {
         if !additionalTracks.isEmpty {
             position = min(timelineDuration, max(0, time))
             additionalTracks.forEach { $0.position = position }
+            guard !outputTracks.isEmpty else { return }
             if !timelinePrepared { prepareTimeline(at: position, play: playing) }
             else { pendingSeek = position; chaseSeek() }
             return
@@ -358,7 +376,12 @@ final class VideoEditorModel: ObservableObject {
         if let parent { parent.updateDuration(); return }
         invalidateExport()
         sizeText = "Updating estimate…"
-        outputDuration = additionalTracks.isEmpty ? edit.outputDuration : mediaTracks.flatMap(\.placedRanges).map(\.upperBound).max() ?? 0
+        if additionalTracks.isEmpty {
+            outputDuration = edit.outputDuration
+        } else {
+            outputDuration = outputTracks.flatMap { VideoTrack(url: $0.url, edit: $0.edit).placedRanges }
+                .map(\.upperBound).max() ?? 0
+        }
         objectWillChange.send()
     }
 
@@ -388,7 +411,16 @@ final class VideoEditorModel: ObservableObject {
 
     private func updateSizeEstimate() {
         guard tracks.contains(where: { !$0.edit.retainedRanges.isEmpty }) else {
-            sizeText = "No video remaining"
+            sizeText = "No segments remaining"
+            return
+        }
+        guard !outputTracks.isEmpty else {
+            sizeText = "Unmute a track to export"
+            return
+        }
+        if audioOnlyOutput {
+            // Approximate AAC size at 128 kbps, independent of the source codec.
+            sizeText = "M4A ≈ " + ByteCountFormatter.string(fromByteCount: Int64(outputDuration * 16_000), countStyle: .file)
             return
         }
         // A size estimate must not encode the entire video or gate export actions.
@@ -404,7 +436,7 @@ final class VideoEditorModel: ObservableObject {
         }
     }
 
-    var canExport: Bool { !closed && !loading && !saving && tracks.contains { !$0.edit.retainedRanges.isEmpty } }
+    var canExport: Bool { !closed && !loading && !saving && !outputTracks.isEmpty }
     var canCrop: Bool { !closed && !loading && !saving && cropFrameSize.width >= 2 && cropFrameSize.height >= 2 }
 
     func toggleCropEditing() {
@@ -443,8 +475,8 @@ final class VideoEditorModel: ObservableObject {
 
     private func prepareExport() async throws -> URL {
         if let renderedURL { return renderedURL }
-        guard !closed, !loading, tracks.contains(where: { !$0.edit.retainedRanges.isEmpty }) else { throw CocoaError(.fileReadNoSuchFile) }
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent("video-editor-\(UUID().uuidString).mp4")
+        guard !closed, !loading, !outputTracks.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("video-editor-\(UUID().uuidString).\(outputExtension)")
         do {
             let sessionReady: (AVAssetExportSession) -> Void = { session in
                 if self.closed { session.cancelExport() }
@@ -602,7 +634,7 @@ final class VideoEditorModel: ObservableObject {
     func resetEdits() {
         guard !closed, !loading, !session.saving else { return }
         beginEdit()
-        edit = VideoEdit(duration: edit.duration)
+        edit = VideoEdit(duration: edit.duration, audioMuted: !isAudioOnly)
         selected = nil
         selectedCut = nil
         selectedSegment = nil
@@ -644,8 +676,8 @@ final class VideoEditorModel: ObservableObject {
         let name = url.deletingPathExtension().lastPathComponent + "-edited"
         var suffix = 1
         while true {
-            let filename = suffix == 1 ? "\(name).mp4" : "\(name)-\(suffix).mp4"
-            let destination = directory.appendingPathComponent(filename)
+            let filename = suffix == 1 ? name : "\(name)-\(suffix)"
+            let destination = directory.appendingPathComponent(filename).appendingPathExtension(renderedURL.pathExtension)
             do {
                 try FileManager.default.copyItem(at: renderedURL, to: destination)
                 return destination
@@ -674,7 +706,7 @@ final class VideoEditorModel: ObservableObject {
             pasteboard.clearContents()
             guard pasteboard.writeObjects([destination as NSURL]) else {
                 try? FileManager.default.removeItem(at: destination)
-                self.error = "Could not copy the exported video to the clipboard."
+                self.error = "Could not copy the exported file to the clipboard."
                 return false
             }
             return true
@@ -688,9 +720,9 @@ final class VideoEditorModel: ObservableObject {
         guard canExport else { return }
         pause()
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.allowedContentTypes = [audioOnlyOutput ? .mpeg4Audio : .mpeg4Movie]
         panel.directoryURL = url.deletingLastPathComponent()
-        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-edited.mp4"
+        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-edited.\(outputExtension)"
         panel.canCreateDirectories = true
         saving = true
         panel.begin { [weak self] response in
@@ -773,11 +805,36 @@ private struct EditorClickCursor: ViewModifier {
 struct VideoEditorView: View {
     @ObservedObject var model: VideoEditorModel
     let onFinish: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
-        VSplitView {
-            VideoCropPreview(model: model)
-                .frame(minHeight: 100, idealHeight: 280, maxHeight: .infinity)
+        Group {
+            if model.loading {
+                ProgressView("Loading recording…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.audioOnlySession {
+                editingControls
+            } else {
+                VSplitView {
+                    VideoCropPreview(model: model)
+                        .frame(minHeight: 100, idealHeight: 280, maxHeight: .infinity)
+                    editingControls
+                }
+            }
+        }
+        .onExitCommand { if model.cropEditing { model.toggleCropEditing() } }
+    }
+
+    private func trackList(rowHeight: CGFloat) -> some View {
+        TrackListScrollView {
+            VStack(spacing: 4) {
+                ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
+                    TrackTimelineRow(track: track, session: model, index: index,
+                                     active: model.activeTrack === track, rowHeight: rowHeight)
+                }
+            }
+        }
+    }
+
+    private var editingControls: some View {
+        Group {
             VStack(spacing: 4) {
                 ZStack {
                     HStack(spacing: 6) {
@@ -798,7 +855,7 @@ struct VideoEditorView: View {
                         .buttonStyle(.plain)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                         .accessibilityLabel("Play from start")
-                        .help("Play from the beginning of the edited video")
+                        .help("Play from the beginning of the edit")
                         .modifier(EditorClickCursor())
                         .disabled(!model.canExport)
                         Button(action: model.togglePlayback) {
@@ -814,17 +871,19 @@ struct VideoEditorView: View {
                         .help(model.playing ? "Pause (Space)" : "Play (Space)")
                         .keyboardShortcut(.space, modifiers: [])
                         .modifier(EditorClickCursor())
-                        .disabled(model.loading)
+                        .disabled(!model.playing && !model.canExport)
                         Color.clear.frame(width: 26, height: 26)
                             .accessibilityHidden(true)
                             .allowsHitTesting(false)
                     }
                 }
-                TrackListScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(Array(model.tracks.enumerated()), id: \.element.id) { index, track in
-                            TrackTimelineRow(track: track, session: model, index: index, active: model.activeTrackID == track.id || (model.activeTrackID == nil && index == 0))
+                Group {
+                    if model.audioOnlySession {
+                        GeometryReader { space in
+                            trackList(rowHeight: space.size.height / CGFloat(model.tracks.count))
                         }
+                    } else {
+                        trackList(rowHeight: 0)
                     }
                 }
                 .frame(minHeight: 90, maxHeight: .infinity)
@@ -838,13 +897,13 @@ struct VideoEditorView: View {
                     Button(action: model.addEmptyTrack) {
                         Label("Add Track", systemImage: "plus")
                     }
-                    .help("Add an empty track from the selected video. Drag in it to create footage; paste a video to add another source.")
+                    .help("Add an empty track from the selected source. Drag in it to create a segment or paste another file.")
                     .disabled(model.loading || model.saving)
                     Button(action: model.activeTrack.addCut) {
                         Label("Add Cut", systemImage: "scissors")
                     }
                     .keyboardShortcut("c", modifiers: [])
-                    .help("Split the blue filmstrip at the playhead (C). Drag the handles apart to trim.")
+                    .help("Split the selected track at the playhead (C). Drag the handles apart to trim.")
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
                     Button(action: model.undoEditorEdit) {
@@ -852,7 +911,7 @@ struct VideoEditorView: View {
                     }
                     .keyboardShortcut("u", modifiers: [])
                     .accessibilityLabel("Undo edit")
-                    .help("Undo the latest crop or edit on the selected track (U)")
+                    .help("Undo the latest edit (U)")
                     .modifier(EditorClickCursor())
                     .disabled(!model.canUndoEditorEdit)
                     Button(action: model.activeTrack.deleteSelectedSegment) {
@@ -873,14 +932,16 @@ struct VideoEditorView: View {
                         .disabled(model.saving)
                         .modifier(EditorClickCursor())
                     }
-                    Button(action: model.toggleCropEditing) {
-                        Label(model.cropEditing ? "Cropping" : "Crop", systemImage: model.crop == nil ? "crop" : "crop.rotate")
+                    if !model.audioOnlySession {
+                        Button(action: model.toggleCropEditing) {
+                            Label(model.cropEditing ? "Cropping" : "Crop", systemImage: model.crop == nil ? "crop" : "crop.rotate")
+                        }
+                        .keyboardShortcut("r", modifiers: [])
+                        .help("Crop the entire video (R)")
+                        .foregroundStyle(model.cropEditing ? Color.accentColor : Color.primary)
+                        .modifier(EditorClickCursor())
+                        .disabled(!model.canCrop && !model.cropEditing)
                     }
-                    .keyboardShortcut("r", modifiers: [])
-                    .help("Crop the entire video (R)")
-                    .foregroundStyle(model.cropEditing ? Color.accentColor : Color.primary)
-                    .modifier(EditorClickCursor())
-                    .disabled(!model.canCrop && !model.cropEditing)
                     Spacer()
                     Button {
                         model.timelineZoom = 1
@@ -901,7 +962,7 @@ struct VideoEditorView: View {
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
                     Button("Save…", action: model.save)
-                        .help("Save edited video to a new location and keep editing (⌘S)")
+                        .help("Save the edit to a new location and keep editing (⌘S)")
                         .keyboardShortcut("s", modifiers: .command)
                         .modifier(EditorClickCursor())
                         .disabled(!model.canExport)
@@ -919,8 +980,8 @@ struct VideoEditorView: View {
                     } label: {
                         Image(systemName: "doc.on.clipboard")
                     }
-                    .accessibilityLabel("Copy exported video and close")
-                    .help("Copy the exported video file to the clipboard and close the editor")
+                    .accessibilityLabel("Copy exported file and close")
+                    .help("Copy the exported file to the clipboard and close the editor")
                     .buttonStyle(.borderedProminent)
                     .modifier(EditorClickCursor())
                     .disabled(!model.canExport)
@@ -930,8 +991,6 @@ struct VideoEditorView: View {
                 .font(.system(size: 11))
                 .frame(minHeight: 160, idealHeight: 320, maxHeight: .infinity)
         }
-        .onExitCommand { if model.cropEditing { model.toggleCropEditing() } }
-        .overlay { if model.loading { ProgressView("Loading recording…").padding().background(.regularMaterial) } }
     }
 
     static func time(_ seconds: Double) -> String {
@@ -971,17 +1030,29 @@ private struct TrackTimelineRow: View {
     @ObservedObject var session: VideoEditorModel
     let index: Int
     let active: Bool
+    let rowHeight: CGFloat
+
+    private var timelineHeight: CGFloat {
+        let curve: CGFloat = track.showSpeedCurve ? 100 : 0
+        if track.isAudioOnly {
+            // Reserve room for the row header, padding and space between rows.
+            return max(108 + curve, rowHeight - 32)
+        }
+        return (track.showWaveform ? 84 : 60) + curve
+    }
 
     var body: some View {
         VStack(spacing: 2) {
             HStack(spacing: 5) {
-                Button {
-                    track.activate()
-                    track.showWaveform.toggle()
-                } label: {
-                    Label("Audio", systemImage: track.showWaveform ? "chevron.down" : "chevron.right")
+                if !track.isAudioOnly {
+                    Button {
+                        track.activate()
+                        track.showWaveform.toggle()
+                    } label: {
+                        Label("Audio", systemImage: track.showWaveform ? "chevron.down" : "chevron.right")
+                    }
+                    .help("Show or hide this track's audio levels")
                 }
-                .help("Show or hide this track's audio levels")
                 Text("\(index + 1) · \(track.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
                 Spacer()
                 Button {
@@ -995,7 +1066,7 @@ private struct TrackTimelineRow: View {
             .font(.system(size: 10))
             .controlSize(.mini)
             EditorTimeline(model: track, curveExpansion: track.showSpeedCurve ? 1 : 0)
-                .frame(height: (track.showSpeedCurve ? 184 : 84) - (track.showWaveform ? 0 : 24))
+                .frame(height: timelineHeight)
         }
         .padding(3)
         .background(active ? Color.accentColor.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 6))

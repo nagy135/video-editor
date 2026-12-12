@@ -2,6 +2,8 @@ import AVFoundation
 
 @MainActor
 public enum VideoEditorMedia {
+    public static let mp3Bitrate = MP3Export.bitrate
+
     private struct FrameGeometry {
         let bounds: CGRect
         let uprightTransform: CGAffineTransform
@@ -143,34 +145,36 @@ public enum VideoEditorMedia {
     }
 
     public static func export(tracks: [VideoTrack], crop: VideoCrop? = nil, to destination: URL,
-                              sessionReady: (AVAssetExportSession) -> Void) async throws {
-        let media = try await timeline(tracks: tracks, crop: crop)
-        let audioOnly = media.videoComposition == nil
-        let preset = audioOnly ? AVAssetExportPresetAppleM4A : AVAssetExportPresetHighestQuality
-        guard let session = AVAssetExportSession(asset: media.composition, presetName: preset) else {
+                              sessionReady: (AVAssetExportSession) -> Void = { _ in }) async throws {
+        var sources = AudioExportSources()
+        defer { sources.cleanUp() }
+        var prepared = tracks
+        for index in tracks.indices {
+            prepared[index].url = try await sources.prepare(tracks[index])
+        }
+        let media = try await timeline(tracks: prepared, crop: crop)
+        guard let video = media.videoComposition else {
+            return try await MP3Export(media.composition, mix: media.audioMix).write(to: destination)
+        }
+        guard let session = AVAssetExportSession(asset: media.composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw CocoaError(.fileWriteUnknown)
         }
-        session.videoComposition = media.videoComposition
+        session.videoComposition = video
         session.audioMix = media.audioMix
         session.audioTimePitchAlgorithm = .varispeed
         sessionReady(session)
         try Task.checkCancellation()
-        try await session.export(to: destination, as: audioOnly ? .m4a : .mp4)
+        try await session.export(to: destination, as: .mp4)
     }
 
     public static func export(url: URL, edit: VideoEdit, crop: VideoCrop? = nil, to destination: URL,
-                              sessionReady: (AVAssetExportSession) -> Void) async throws {
-        let composition = try await composition(url: url, edit: edit, includeAudio: edit.effectiveAudioVolume > 0)
+                              sessionReady: (AVAssetExportSession) -> Void = { _ in }) async throws {
+        var sources = AudioExportSources()
+        defer { sources.cleanUp() }
+        let source = try await sources.prepare(VideoTrack(url: url, edit: edit))
+        let composition = try await composition(url: source, edit: edit, includeAudio: edit.effectiveAudioVolume > 0)
         guard !composition.tracks.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-        let video = composition.tracks(withMediaType: .video).first
-        let preset = video == nil ? AVAssetExportPresetAppleM4A : AVAssetExportPresetHighestQuality
-        guard let session = AVAssetExportSession(asset: composition, presetName: preset) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        if let video {
-            session.videoComposition = try await videoComposition(track: video, duration: composition.duration, crop: crop)
-        }
-        session.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: edit.outputDuration, preferredTimescale: 60000))
+        var audioMix: AVAudioMix?
         if edit.effectiveAudioVolume > 0, edit.effectiveAudioVolume < 1 {
             let mix = AVMutableAudioMix()
             mix.inputParameters = composition.tracks(withMediaType: .audio).map { track in
@@ -178,12 +182,21 @@ public enum VideoEditorMedia {
                 parameters.setVolume(edit.effectiveAudioVolume, at: .zero)
                 return parameters
             }
-            session.audioMix = mix
+            audioMix = mix
         }
+        guard let track = composition.tracks(withMediaType: .video).first else {
+            return try await MP3Export(composition, mix: audioMix).write(to: destination)
+        }
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        session.videoComposition = try await videoComposition(track: track, duration: composition.duration, crop: crop)
+        session.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: edit.outputDuration, preferredTimescale: 60000))
+        if let audioMix { session.audioMix = audioMix }
         session.audioTimePitchAlgorithm = .varispeed
         sessionReady(session)
         try Task.checkCancellation()
-        try await session.export(to: destination, as: video == nil ? .m4a : .mp4)
+        try await session.export(to: destination, as: .mp4)
     }
 
     private static func videoComposition(track: AVAssetTrack, duration: CMTime,

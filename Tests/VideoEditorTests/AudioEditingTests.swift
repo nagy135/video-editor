@@ -18,6 +18,19 @@ struct AudioEditingTests {
         try #require(predicate())
     }
 
+    private func verifyMP3(_ url: URL, duration: Double) async throws {
+        let asset = AVURLAsset(url: url)
+        #expect(url.pathExtension == "mp3")
+        #expect(try await asset.loadTracks(withMediaType: .video).isEmpty)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        try #require(tracks.count == 1)
+        let format = try #require(try await tracks[0].load(.formatDescriptions).first)
+        #expect(CMFormatDescriptionGetMediaSubType(format) == kAudioFormatMPEGLayer3)
+        // AVFoundation includes the MP3 header frame and encoder padding in its duration.
+        let seconds = try await asset.load(.duration).seconds
+        #expect(abs(seconds - duration) < 0.08)
+    }
+
     @Test func waveformReplacesPreviewAndSupportsDirectEdits() async throws {
         _ = NSApplication.shared
         let model = VideoEditorModel(url: input)
@@ -92,6 +105,7 @@ struct AudioEditingTests {
         model.edit.end = 5.5
         model.edit.cuts = [VideoCut(start: 1, end: 2)]
         model.changed()
+        #expect(model.sizeText.hasPrefix("MP3 ≈ "))
         model.playFromStart()
         try await waitUntil { model.position > 2.1 && model.player.rate > 0 }
         #expect(model.player.currentTime().seconds < model.position - 1)
@@ -99,13 +113,13 @@ struct AudioEditingTests {
         model.edit.points = [SpeedPoint(time: 0, speed: 2)]
         model.setOutputVolume(0.5)
         let output = try await model.exportVideo()
-        #expect(output.lastPathComponent == "song-edited.m4a")
-        let asset = AVURLAsset(url: output)
-        #expect(try await asset.loadTracks(withMediaType: .video).isEmpty)
-        #expect(try await asset.loadTracks(withMediaType: .audio).count == 1)
-        #expect(abs(try await asset.load(.duration).seconds - 2) < 0.06)
-        let waveform = try await AudioWaveform.load(url: output)
-        #expect((waveform?.peaks.max() ?? 0) > 0.5)
+        #expect(output.lastPathComponent == "song-edited.mp3")
+        try await verifyMP3(output, duration: 2)
+        let waveform = try #require(try await AudioWaveform.load(url: output))
+        try #require(waveform.peaks.count > 150)
+        #expect(waveform.peaks[12] > 0.5)
+        #expect(waveform.peaks[50] < 0.01)
+        #expect(waveform.peaks[150] > 0.5)
         model.resetEdits()
         model.edit.points = [SpeedPoint(time: 1, speed: 1), SpeedPoint(time: 3, speed: 3), SpeedPoint(time: 5, speed: 1)]
         model.changed()
@@ -114,8 +128,14 @@ struct AudioEditingTests {
         #expect(await model.copyExport(to: pasteboard))
         let files = try #require(pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL])
         let ramp = try #require(files.first)
-        #expect(ramp.lastPathComponent == "song-edited-2.m4a")
-        #expect(abs(try await AVURLAsset(url: ramp).load(.duration).seconds - model.outputDuration) < 0.06)
+        #expect(ramp.lastPathComponent == "song-edited-2.mp3")
+        try await verifyMP3(ramp, duration: model.outputDuration)
+        let rampWaveform = try #require(try await AudioWaveform.load(url: ramp))
+        try #require(rampWaveform.peaks.count > 300)
+        // Short slices of compressed MP3 must retain sound on both sides of the pause.
+        #expect(rampWaveform.peaks[140] > 0.5)
+        #expect(rampWaveform.peaks[195] < 0.01)
+        #expect(rampWaveform.peaks[280] > 0.5)
         #expect(try Data(contentsOf: input) == Data(contentsOf: source))
     }
 
@@ -135,10 +155,10 @@ struct AudioEditingTests {
         let mix = try await VideoEditorMedia.timeline(tracks: model.mediaTracks)
         #expect(mix.videoComposition == nil)
         #expect(mix.audioMix.inputParameters.count == 2)
-        let output = FileManager.default.temporaryDirectory.appendingPathComponent("mix-\(UUID()).m4a")
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("mix-\(UUID()).mp3")
         defer { try? FileManager.default.removeItem(at: output) }
         try await VideoEditorMedia.export(tracks: model.mediaTracks, to: output) { _ in }
-        #expect(abs(try await AVURLAsset(url: output).load(.duration).seconds - 5) < 0.06)
+        try await verifyMP3(output, duration: 5)
         let waveform = try #require(try await AudioWaveform.load(url: output))
         try #require(waveform.peaks.count > 400)
         #expect(waveform.peaks[100] > 0.5)

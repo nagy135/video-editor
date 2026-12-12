@@ -1,0 +1,15 @@
+{
+  "originHash" : "46bd51a5afa6cd832f3b4a1a8df599679c3fac9a3abb0dc2beb3f1862636f206",
+  "pins" : [
+    {
+      "identity" : "swift-lame",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Phisto/swift-lame.git",
+      "state" : {
+        "revision" : "d85ee80128d7cc36796c984463cfd75b1d38587d",
+        "version" : "3.100.0"
+      }
+    }
+  ],
+  "version" : 3
+}

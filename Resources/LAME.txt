@@ -1,0 +1,13 @@
+Video Editor uses LAME 3.100 for MP3 encoding.
+Copyright © the LAME Project and its contributors.
+https://lame.sourceforge.io/
+
+Swift Package Manager builds the encoder from swift-lame 3.100.0.
+https://github.com/Phisto/swift-lame/tree/3.100.0
+
+See LAME-LICENSE.txt for the GNU Lesser General Public License, version 3.
+The incorporated GNU General Public License, version 3, is available at
+https://www.gnu.org/licenses/gpl-3.0.txt
+
+Video Editor source and build instructions
+https://github.com/nagy135/video-editor

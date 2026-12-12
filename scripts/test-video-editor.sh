@@ -1,5 +1,5 @@
 #!/bin/bash
-# ffmpeg is a test-fixture generator only; the app uses native AVFoundation.
+# ffmpeg is a test-fixture generator only; the app uses AVFoundation and LAME.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fixture_directory="$(mktemp -d)"
@@ -18,6 +18,10 @@ ffmpeg -hide_banner -loglevel error -y \
     -t 6 -af "volume=0:enable='between(t,2,3)'" -c:a libmp3lame -q:a 3 "$fixture_directory/song.mp3"
 AUDIO_EDITOR_TEST_FIXTURE="$fixture_directory/song.mp3" \
     VIDEO_EDITOR_TEST_FIXTURE="$fixture_directory/audio.mp4" swift test --no-parallel --filter AudioEditingTests
+ffmpeg -hide_banner -loglevel error -y -i "$fixture_directory/song.mp3" \
+    -ac 2 -ar 48000 -c:a aac "$fixture_directory/song.m4a"
+AUDIO_EDITOR_TEST_FIXTURE="$fixture_directory/song.m4a" \
+    swift test --no-parallel --filter playbackSkipsCutsAndExportContainsOnlyEditedAudio
 for fixture in audio silent delayed-audio; do
     VIDEO_EDITOR_TEST_FIXTURE="$fixture_directory/$fixture.mp4" swift test --no-parallel
 done

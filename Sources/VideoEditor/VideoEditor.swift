@@ -62,7 +62,7 @@ final class VideoEditorModel: ObservableObject {
     @Published private(set) var isAudioOnly = false
     var audioOnlySession: Bool { tracks.allSatisfy(\.isAudioOnly) }
     var audioOnlyOutput: Bool { outputTracks.allSatisfy(\.isAudioOnly) }
-    private var outputExtension: String { audioOnlyOutput ? "m4a" : "mp4" }
+    private var outputExtension: String { audioOnlyOutput ? "mp3" : "mp4" }
     private var outputTracks: [VideoEditorModel] {
         tracks.filter { (!$0.isAudioOnly || $0.edit.effectiveAudioVolume > 0) && !$0.edit.retainedRanges.isEmpty }
     }
@@ -171,7 +171,7 @@ final class VideoEditorModel: ObservableObject {
     private var preparedEdit: VideoEdit?
     private var preparedComposition: AVMutableComposition?
     private var itemGeneration = 0
-    private var exportSession: AVAssetExportSession?
+    private var exportTask: Task<Void, Error>?
     private var observer: Any?
     private var endObserver: NSObjectProtocol?
     private var seeking = false
@@ -386,8 +386,8 @@ final class VideoEditorModel: ObservableObject {
     }
 
     private func invalidateExport() {
-        exportSession?.cancelExport()
-        exportSession = nil
+        exportTask?.cancel()
+        exportTask = nil
         if let renderedURL { try? FileManager.default.removeItem(at: renderedURL) }
         renderedURL = nil
     }
@@ -419,8 +419,8 @@ final class VideoEditorModel: ObservableObject {
             return
         }
         if audioOnlyOutput {
-            // Approximate AAC size at 128 kbps, independent of the source codec.
-            sizeText = "M4A ≈ " + ByteCountFormatter.string(fromByteCount: Int64(outputDuration * 16_000), countStyle: .file)
+            let bytes = outputDuration * Double(VideoEditorMedia.mp3Bitrate) * 1000 / 8
+            sizeText = "MP3 ≈ " + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
             return
         }
         // A size estimate must not encode the entire video or gate export actions.
@@ -478,24 +478,24 @@ final class VideoEditorModel: ObservableObject {
         guard !closed, !loading, !outputTracks.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
         let target = FileManager.default.temporaryDirectory.appendingPathComponent("video-editor-\(UUID().uuidString).\(outputExtension)")
         do {
-            let sessionReady: (AVAssetExportSession) -> Void = { session in
-                if self.closed { session.cancelExport() }
-                else { self.exportSession = session }
+            let task = Task {
+                if additionalTracks.isEmpty {
+                    try await VideoEditorMedia.export(url: url, edit: edit, crop: crop, to: target)
+                } else {
+                    try await VideoEditorMedia.export(tracks: mediaTracks, crop: crop, to: target)
+                }
             }
-            if additionalTracks.isEmpty {
-                try await VideoEditorMedia.export(url: url, edit: edit, crop: crop, to: target, sessionReady: sessionReady)
-            } else {
-                try await VideoEditorMedia.export(tracks: mediaTracks, crop: crop, to: target, sessionReady: sessionReady)
-            }
+            exportTask = task
+            try await task.value
             guard !closed else { throw CancellationError() }
             let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
             renderedURL = target
-            exportSession = nil
+            exportTask = nil
             return target
         } catch {
-            exportSession = nil
+            exportTask = nil
             try? FileManager.default.removeItem(at: target)
             throw error
         }
@@ -720,7 +720,7 @@ final class VideoEditorModel: ObservableObject {
         guard canExport else { return }
         pause()
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [audioOnlyOutput ? .mpeg4Audio : .mpeg4Movie]
+        panel.allowedContentTypes = [audioOnlyOutput ? .mp3 : .mpeg4Movie]
         panel.directoryURL = url.deletingLastPathComponent()
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-edited.\(outputExtension)"
         panel.canCreateDirectories = true
@@ -752,7 +752,7 @@ final class VideoEditorModel: ObservableObject {
         waveformDecodeTask?.cancel()
         waveformTask?.cancel()
         pause()
-        exportSession?.cancelExport()
+        exportTask?.cancel()
         if let observer { player.removeTimeObserver(observer) }
         observer = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }

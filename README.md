@@ -2,7 +2,7 @@
 
 A native macOS editor for video and audio files with multiple tracks, for trimming the start/end of a clip and creating smooth playback-speed curves from **1× to 10×**. Includes a player, immediate scrubbing, live edited duration, an audio waveform for finding speech, and an instant estimated output size. Original files are preserved.
 
-Requires macOS 15+ and Xcode 16+ / Swift 6+. Uses AppKit, SwiftUI, and AVFoundation; no third-party runtime dependencies.
+Requires macOS 15+ and Xcode 16+ / Swift 6+. Uses AppKit, SwiftUI, and AVFoundation. Swift Package Manager builds [LAME](https://github.com/Phisto/swift-lame/tree/3.100.0) into the app for MP3 encoding. No separate encoder installation is needed.
 
 ## Install
 
@@ -31,7 +31,7 @@ Open an MP3, M4A, WAV, or another audio file supported by AVFoundation. The wave
 
 Drag the waveform edges to trim or click inside to move the playhead. Press **C** to split, then drag the handles apart or select a piece and press **D** to delete it. Press **U** to undo and **Space** to play. Zoom, speed curves, volume, and multiple tracks work as in video edits.
 
-Save and quick export create **M4A (AAC)** files and preserve the original. If every audio track is muted, unmute one to export. Pasting a video adds a video track and brings back the preview and crop controls. Edits with video segments export as MP4.
+Save, Finder export, and clipboard export always create **MP3 files at 192 kbps** for audio-only edits, regardless of the input format. Original files are preserved. If every audio track is muted, unmute one to export. Pasting a video adds a video track and brings back the preview and crop controls. Edits with video segments export as MP4.
 
 ## Editing
 
@@ -45,10 +45,10 @@ Save and quick export create **M4A (AAC)** files and preserve the original. If e
 - Control-scroll or pinch over any row to zoom the shared timeline around the pointer. The selected speed is shown to three decimal places.
 - Normal scrolling moves through the track section. Shift-scroll pans every timeline together; Control-scroll zooms, including over the speed graph. The reset-zoom icon restores both views without changing edits; the reset-edits icon clears trimming, speed points, and cuts.
 - Click the centered play/pause icon or press Space to preview continuously across splits and trimmed gaps. The smaller button to its left starts playback from the first remaining frame. Playback stops at the end of the whole edit. Preview uses a continuous composition with gaps already removed, so crossing a cut does not issue a seek. The time readout shows source position / edited duration. The right readout shows an approximate file size immediately, then the exact size after export.
-- Use the bottom-right **folder** button to export beside the original, reveal the file in Finder, and close the editor. The **clipboard** button copies the exported file for pasting into other apps and closes the editor. Both create a lasting `-edited.mp4` or `-edited.m4a` file beside the original, adding a number if that name is taken.
+- Use the bottom-right **folder** button to export beside the original, reveal the file in Finder, and close the editor. The **clipboard** button copies the exported file for pasting into other apps and closes the editor. Both create a lasting `-edited.mp4` or `-edited.mp3` file beside the original, adding a number if that name is taken.
 - Each row’s **1×–10× speed curve** starts folded; use its **Speed** button to show or hide it. Use the **Audio** chevron beside the track name to fold or unfold that row’s teal audio waveform. The waveform appears above its filmstrip and shows louder sections and pauses. Click or drag it to scrub; it stays aligned with the video when zooming or panning. Removed sections are dimmed. Clips without audio show “No audio”.
 - Video tracks start muted, with only a small speaker icon to the left of the audio track. Click to unmute, then hover over the icon to reveal a volume slider over the waveform. Moving away hides the slider without reserving timeline space. Click the icon again to mute; unmuting restores the previous level. Changes apply to playback and to saved/exported videos. Multi-track audio changes pause playback so the updated mix is used on the next play. Fully muted video exports contain no audio track. Volume changes share the U undo history.
-- Click **Save…** or press ⌘S to choose a new save location and keep editing. Save renders the current edit to MP4 or M4A and protects the original recording from being overwritten. Closing an edit without exporting or saving keeps the original file and discards the edit.
+- Click **Save…** or press ⌘S to choose a new save location and keep editing. Save renders the current edit to MP4 or MP3 and protects the original recording from being overwritten. Closing an edit without exporting or saving keeps the original file and discards the edit.
 
 Video exports render at 30 fps. Audio follows speed, including pitch changes. Smoothstep interpolation joins speed points without overshoot; duration and export share the same 100 ms source slices with constant-rate coalescing. Video is rendered only when saving or exporting, so size estimation never blocks these actions. Zoom only changes the view.
 
@@ -61,6 +61,6 @@ swift test
 ./scripts/test-video-editor.sh
 ```
 
-The last command requires ffmpeg only to generate test fixtures. It tests MP3 waveform editing, playback, M4A export, and mixing audio with video. It also exercises video with audio, silent video, and delayed audio, each at 1×, constant 10×, a smooth speed ramp, and a ramp with overlapping cuts. Checks cover duration, decodable frames, track counts, and preservation of source bytes. Playback tests additionally check continuous cut joins without player time jumps, restart, and paused scrubbing. Quit-shortcut tests cover confirmation, cancellation, and quick QQ. The video tests use `VIDEO_EDITOR_TEST_FIXTURE` for a six-second 640×360 fixture. Audio editing tests also use `AUDIO_EDITOR_TEST_FIXTURE` for a six-second MP3. The script sets both variables.
+The last command requires ffmpeg only to generate test fixtures. It tests MP3 waveform editing, playback, MP3 export from MP3 and M4A sources, and mixing audio with video. It also exercises video with audio, silent video, and delayed audio, each at 1×, constant 10×, a smooth speed ramp, and a ramp with overlapping cuts. Checks cover duration, decodable frames, track counts, and preservation of source bytes. Playback tests additionally check continuous cut joins without player time jumps, restart, and paused scrubbing. Quit-shortcut tests cover confirmation, cancellation, and quick QQ. The video tests use `VIDEO_EDITOR_TEST_FIXTURE` for a six-second 640×360 fixture. Audio editing tests also use `AUDIO_EDITOR_TEST_FIXTURE` for a six-second clip with silence from 2 to 3 seconds. The script sets both variables.
 
 GitHub Actions tests and builds the app on macOS, then uploads a zipped app artifact. The package has a UI executable (`VideoEditor`) and a media/model library (`VideoEditorCore`).

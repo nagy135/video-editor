@@ -134,6 +134,26 @@ struct TimelineViewportTests {
         #expect(!root.waveformVisible)
     }
 
+    @Test func trimConnectorsTrackSourceTimeAndClipAtViewportEdges() throws {
+        let overview = NSRect(x: 38, y: 18, width: 800, height: 24)
+        let start = AutoTrimDetail(frame: .zero, isStart: true, edge: 0, marker: 0.25)
+        let end = AutoTrimDetail(frame: .zero, isStart: false, edge: 10, marker: 9.75)
+        let left = try #require(start.sourceFrame(in: overview, visible: 0...10))
+        let right = try #require(end.sourceFrame(in: overview, visible: 0...10))
+        #expect(left.minX == overview.minX)
+        #expect(left.width == 60)
+        #expect(right.maxX == overview.maxX)
+        #expect(right.width == 60)
+        let zoomed = try #require(end.sourceFrame(in: overview, visible: 8...12))
+        #expect(zoomed.midX == overview.minX + 350)
+        #expect(zoomed.width == 200)
+        #expect(start.sourceFrame(in: overview, visible: 8...12) == nil)
+        #expect(start.sourceFrame(in: overview, visible: 0...0.5) == nil)
+        let long = try #require(end.sourceFrame(in: overview, visible: 0...600))
+        #expect(long.width == 20)
+        #expect(overview.contains(long))
+    }
+
     @Test func horizontalScrollPansZoomedTimelineWithoutShift() throws {
         let root = model(duration: 20)
         defer { root.close() }

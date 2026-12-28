@@ -1072,7 +1072,7 @@ private struct TrackTimelineRow: View {
         let curve: CGFloat = track.showSpeedCurve ? 100 : 0
         if track.isAudioOnly {
             // Reserve room for the row header, padding and space between rows.
-            return max((track.showingTrimDetails ? 152 : 108) + curve, rowHeight - 32)
+            return max((track.showingTrimDetails ? 184 : 108) + curve, rowHeight - 32)
         }
         let details = track.showingTrimDetails ? VideoTimelineView.videoDetailHeight : 0
         return (track.waveformVisible ? 84 : 60) + curve + details

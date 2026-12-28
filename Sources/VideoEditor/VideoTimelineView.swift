@@ -109,19 +109,19 @@ final class VideoTimelineView: NSView {
     }
 
     private var graph: NSRect { NSRect(x: 38, y: 8 - 100 * (1 - curveExpansion), width: max(1, bounds.width - 54), height: 88) }
-    static let videoDetailHeight: CGFloat = 78
-    private static let detailHeader: CGFloat = 22
+    static let videoDetailHeight: CGFloat = 124
+    private var connectorHeight: CGFloat { model.isAudioOnly ? 30 : 22 }
 
     private var audio: NSRect {
         let top = 18 + 100 * curveExpansion
         let available = bounds.height - top - 8
-        let height = model.showingTrimDetails ? (available - Self.detailHeader) / 2 : available
+        let height = model.showingTrimDetails ? (available - connectorHeight) * 0.39 : available
         return NSRect(x: graph.minX, y: top, width: graph.width,
                       height: model.isAudioOnly ? max(1, height) : 24)
     }
     private var detailBand: NSRect {
         guard model.showingTrimDetails else { return .zero }
-        let height = model.isAudioOnly ? audio.height + Self.detailHeader : Self.videoDetailHeight
+        let height = model.isAudioOnly ? max(0, bounds.height - audio.maxY - 8) : Self.videoDetailHeight
         return NSRect(x: 0, y: audio.maxY, width: bounds.width, height: height)
     }
     private var strip: NSRect {
@@ -460,7 +460,6 @@ final class VideoTimelineView: NSView {
         }
         guard model.edit.duration > 0 else { return }
         if model.waveformVisible { drawAudio() }
-        for detail in trimDetails { drawTrimDetail(detail) }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: strip.insetBy(dx: -6, dy: -4)).addClip()
         if !model.isAudioOnly { drawFilmstrip() }
@@ -514,6 +513,7 @@ final class VideoTimelineView: NSView {
         }
         NSGraphicsContext.restoreGraphicsState()
         if let trim = model.autoTrim { drawAutoTrim(trim) }
+        if model.showingTrimDetails { drawTrimDetails() }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: NSRect(x: graph.minX, y: 8, width: graph.width, height: strip.maxY - 8 + 3)).addClip()
         let playhead = NSBezierPath()
@@ -630,57 +630,34 @@ final class VideoTimelineView: NSView {
         drawWaveform(waveform, in: audio, start: visibleStart, duration: visibleDuration, compact: !model.isAudioOnly)
     }
 
-    /// The two windows always cover one second of source time. Leave empty
-    /// space beyond the recording so even a cut near zero stays centered.
-    struct TrimDetail {
-        let frame: NSRect
-        let title: String
-        let edge: Double
-        let marker: Double?
-        var center: Double { marker ?? edge }
-        static let duration = 1.0
-        var start: Double { center - Self.duration / 2 }
-    }
-
-    var trimDetails: [TrimDetail] {
+    var trimDetails: [AutoTrimDetail] {
         guard model.showingTrimDetails else { return [] }
         let ranges = model.edit.retainedRanges
         guard let first = ranges.first, let last = ranges.last else { return [] }
         let band = detailBand
-        let width = max(1, (graph.width - 10) / 2)
-        let frame = NSRect(x: graph.minX, y: band.minY + Self.detailHeader, width: width,
-                           height: max(1, band.height - Self.detailHeader))
-        let trim = model.autoTrim
+        let gap: CGFloat = 26
+        let width = max(1, (graph.width - gap) / 2)
+        let frame = NSRect(x: graph.minX, y: band.minY + connectorHeight, width: width,
+                           height: max(1, band.height - connectorHeight - (model.isAudioOnly ? 0 : 6)))
         return [
-            TrimDetail(frame: frame, title: "Start", edge: first.lowerBound, marker: trim?.start),
-            TrimDetail(frame: frame.offsetBy(dx: width + 10, dy: 0), title: "End",
-                       edge: last.upperBound, marker: trim?.end)
+            AutoTrimDetail(frame: frame, isStart: true, edge: first.lowerBound, marker: model.autoTrim?.start),
+            AutoTrimDetail(frame: frame.offsetBy(dx: width + gap, dy: 0), isStart: false,
+                           edge: last.upperBound, marker: model.autoTrim?.end)
         ]
     }
 
-    private func drawTrimDetail(_ detail: TrimDetail) {
-        guard let waveform = model.waveform else { return }
-        let rect = detail.frame
-        let label = detail.marker == nil ? detail.title + " · unchanged" : detail.title
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
-            .foregroundColor: NSColor.secondaryLabelColor
-        ]
-        label.draw(at: NSPoint(x: rect.minX, y: rect.minY - 16), withAttributes: attributes)
-        let time = VideoEditorView.time(detail.center)
-        time.draw(at: NSPoint(x: rect.midX - time.size(withAttributes: attributes).width / 2,
-                              y: rect.minY - 16), withAttributes: attributes)
-        NSColor.controlBackgroundColor.setFill()
-        NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
-        drawWaveform(waveform, in: rect, start: detail.start, duration: TrimDetail.duration, compact: false)
-        if let marker = detail.marker {
-            let width = min(rect.width / 2, abs(marker - detail.edge) * rect.width / TrimDetail.duration)
-            NSColor.systemRed.withAlphaComponent(0.35).setFill()
-            NSRect(x: marker > detail.edge ? rect.midX - width : rect.midX,
-                   y: rect.minY, width: width, height: rect.height).fill()
+    private func drawTrimDetails() {
+        let details = trimDetails
+        guard let waveform = model.waveform, let first = details.first else { return }
+        AutoTrimDetail.drawDivider(at: graph.midX, from: first.frame.minY, to: first.frame.maxY)
+        for detail in details {
+            if let source = detail.sourceFrame(in: audio, visible: visibleStart...visibleEnd) {
+                detail.drawConnector(from: source)
+            }
+            detail.draw { rect in
+                drawWaveform(waveform, in: rect, start: detail.start, duration: AutoTrimDetail.duration, compact: false)
+            }
         }
-        (detail.marker == nil ? NSColor.secondaryLabelColor : NSColor.systemRed).setFill()
-        NSRect(x: rect.midX - 1, y: rect.minY, width: 2, height: rect.height).fill()
     }
 
     private func drawWaveform(_ waveform: AudioWaveform, in rect: NSRect, start: Double, duration: Double, compact: Bool) {

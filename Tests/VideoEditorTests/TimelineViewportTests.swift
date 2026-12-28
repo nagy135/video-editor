@@ -96,6 +96,27 @@ struct TimelineViewportTests {
         #expect((views[1].accessibilityValue() as? String)?.contains("time 0.00–20.00") == true)
     }
 
+    @Test func horizontalScrollPansZoomedTimelineWithoutShift() throws {
+        let root = model(duration: 20)
+        defer { root.close() }
+        let view = VideoTimelineView(model: root)
+        view.frame = NSRect(x: 0, y: 0, width: 1054, height: 136)
+        let pointer = NSPoint(x: 500, y: 60)
+        root.timelineZoom = 2
+        root.timelineStart = 5
+
+        // The visible ten seconds span 1,000 points. Ignore small vertical drift.
+        view.scrollWheel(with: try scrollEvent(at: pointer, x: -100, y: 4))
+        #expect(root.timelineStart == 6)
+        view.scrollWheel(with: try scrollEvent(at: pointer, x: 4, y: -100))
+        #expect(root.timelineStart == 6)
+        view.scrollWheel(with: try scrollEvent(at: pointer, x: 800, y: 0))
+        #expect(root.timelineStart == 0)
+        view.scrollWheel(with: try scrollEvent(at: pointer, x: -1200, y: 0))
+        #expect(root.timelineStart == 10)
+        #expect(root.timelineZoom == 2)
+    }
+
     @Test func trackListUsesOverlayScrollbarWhenRowsOverflow() async throws {
         let content = VStack(spacing: 0) {
             ForEach(0..<5) { _ in Color.clear.frame(height: 140) }

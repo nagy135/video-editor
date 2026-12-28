@@ -193,7 +193,7 @@ final class VideoTimelineView: NSView {
             .sink { [weak self] in
                 MainActor.assumeIsolated { self?.refreshViewport() }
             }
-        toolTip = "Drag to scrub or drag the ends to trim. Press C to split, then drag the handles apart to remove a section. Click a segment and press D or X to delete it. Drag in a gap to restore a segment or click the join button to restore the gap. Press U to undo. Control-scroll or pinch to zoom, Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×."
+        toolTip = "Drag to scrub or drag the ends to trim. Press C to split, then drag the handles apart to remove a section. Click a segment and press D or X to delete it. Drag in a gap to restore a segment or click the join button to restore the gap. Press U to undo. Control-scroll or pinch to zoom. Slide two fingers sideways or Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×."
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -339,17 +339,17 @@ final class VideoTimelineView: NSView {
     override func scrollWheel(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         guard bounds.contains(p), drag == nil else { super.scrollWheel(with: event); return }
-        let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            ? event.scrollingDeltaX : event.scrollingDeltaY
+        let horizontal = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
+        let delta = horizontal ? event.scrollingDeltaX : event.scrollingDeltaY
         if event.modifierFlags.contains(.control) {
             let sensitivity = event.hasPreciseScrollingDeltas ? 0.012 : 0.12
             zoom(by: max(-1, min(1, -Double(delta) * sensitivity)), at: p, timelineOnly: true)
-        } else if event.modifierFlags.contains(.shift) {
+        } else if event.modifierFlags.contains(.shift) || (horizontal && timeZoom > 1) {
             visibleStart = min(max(0, model.timelineDuration - visibleDuration),
                                max(0, visibleStart - delta / graph.width * visibleDuration))
             viewportChanged()
         } else {
-            // Let the track list consume ordinary wheel/trackpad scrolling.
+            // Leave vertical scrolling to the track list.
             super.scrollWheel(with: event)
         }
     }

@@ -2,6 +2,22 @@ import Testing
 @testable import VideoEditorCore
 
 struct AudioTrimTests {
+    @Test func acceptsTenMillisecondsOnEitherSideAfterSafetyMargins() throws {
+        let peaks: [Float] = (0..<200).map { (5..<191).contains($0) ? 1 : 0 }
+        let waveform = AudioWaveform(peaks: peaks, interval: 0.01)
+        var edit = VideoEdit(duration: 2)
+        let trim = try #require(waveform.suggestedTrim(for: edit))
+        #expect(trim.start == 0.04)
+        let end = try #require(trim.end)
+        #expect(abs(end - 1.99) < 1e-9)
+
+        edit.start = 0.03
+        #expect(waveform.suggestedTrim(for: edit)?.start == 0.04)
+        edit.start = 0.031
+        edit.end = 1.999
+        #expect(waveform.suggestedTrim(for: edit) == nil)
+    }
+
     @Test(arguments: [Float(1), 0.02])
     func rejectsIsolatedNoiseAndRecoversQuietAttackAndFade(volume: Float) throws {
         var peaks = [Float](repeating: 0, count: 500)

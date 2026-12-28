@@ -57,9 +57,10 @@ extension AudioWaveform {
         }
 
         guard let start = edge(fromEnd: false), let end = edge(fromEnd: true), start < end else { return nil }
-        // Avoid proposing tiny trims due to codec padding or bin rounding.
-        let trim = AudioTrim(start: start >= first.lowerBound + 0.1 ? start : nil,
-                             end: end <= last.upperBound - 0.1 ? end : nil)
+        // Allow for floating-point rounding at exactly 10 ms after the safety margins.
+        let minimumTrim = 0.01
+        let trim = AudioTrim(start: start - first.lowerBound + 1e-9 >= minimumTrim ? start : nil,
+                             end: last.upperBound - end + 1e-9 >= minimumTrim ? end : nil)
         return trim.start == nil && trim.end == nil ? nil : trim
     }
 }

@@ -146,6 +146,8 @@ final class VideoEditorModel: ObservableObject {
     }
     @Published private(set) var autoTrim: AudioTrim?
     @Published private(set) var nothingToTrim = false
+    var showingTrimDetails: Bool { autoTrim != nil || nothingToTrim }
+    var waveformVisible: Bool { showWaveform || showingTrimDetails }
     @Published var position = 0.0
     @Published var playing = false
     @Published var selected: UUID?
@@ -1070,9 +1072,10 @@ private struct TrackTimelineRow: View {
         let curve: CGFloat = track.showSpeedCurve ? 100 : 0
         if track.isAudioOnly {
             // Reserve room for the row header, padding and space between rows.
-            return max(108 + curve, rowHeight - 32)
+            return max((track.showingTrimDetails ? 152 : 108) + curve, rowHeight - 32)
         }
-        return (track.showWaveform ? 84 : 60) + curve
+        let details = track.showingTrimDetails ? VideoTimelineView.videoDetailHeight : 0
+        return (track.waveformVisible ? 84 : 60) + curve + details
     }
 
     var body: some View {
@@ -1083,8 +1086,9 @@ private struct TrackTimelineRow: View {
                         track.activate()
                         track.showWaveform.toggle()
                     } label: {
-                        Label("Audio", systemImage: track.showWaveform ? "chevron.down" : "chevron.right")
+                        Label("Audio", systemImage: track.waveformVisible ? "chevron.down" : "chevron.right")
                     }
+                    .disabled(track.showingTrimDetails)
                 }
                 Text("\(index + 1) · \(track.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
                 Spacer()
@@ -1101,11 +1105,11 @@ private struct TrackTimelineRow: View {
                 }
                 // Keep Cancel under the pointer when the confirmation button appears.
                 Button {
-                    if track.autoTrim == nil { track.proposeAutoTrim() }
-                    else { track.cancelAutoTrim() }
+                    if track.showingTrimDetails { track.cancelAutoTrim() }
+                    else { track.proposeAutoTrim() }
                 } label: {
-                    Label(track.autoTrim == nil ? "Auto Trim" : "Cancel",
-                          systemImage: track.autoTrim == nil ? "scissors" : "xmark")
+                    Label(track.showingTrimDetails ? "Cancel" : "Auto Trim",
+                          systemImage: track.showingTrimDetails ? "xmark" : "scissors")
                         .frame(width: 64)
                 }
                 .disabled(track.waveform == nil || track.edit.retainedRanges.isEmpty)

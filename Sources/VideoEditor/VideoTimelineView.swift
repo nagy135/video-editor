@@ -109,14 +109,25 @@ final class VideoTimelineView: NSView {
     }
 
     private var graph: NSRect { NSRect(x: 38, y: 8 - 100 * (1 - curveExpansion), width: max(1, bounds.width - 54), height: 88) }
+    static let videoDetailHeight: CGFloat = 78
+    private static let detailHeader: CGFloat = 22
+
     private var audio: NSRect {
         let top = 18 + 100 * curveExpansion
+        let available = bounds.height - top - 8
+        let height = model.showingTrimDetails ? (available - Self.detailHeader) / 2 : available
         return NSRect(x: graph.minX, y: top, width: graph.width,
-                      height: model.isAudioOnly ? max(1, bounds.height - top - 8) : 24)
+                      height: model.isAudioOnly ? max(1, height) : 24)
+    }
+    private var detailBand: NSRect {
+        guard model.showingTrimDetails else { return .zero }
+        let height = model.isAudioOnly ? audio.height + Self.detailHeader : Self.videoDetailHeight
+        return NSRect(x: 0, y: audio.maxY, width: bounds.width, height: height)
     }
     private var strip: NSRect {
         if model.isAudioOnly { return audio }
-        return NSRect(x: graph.minX, y: audio.maxY + 4 - (model.showWaveform ? 0 : 24), width: graph.width, height: 30)
+        let top = model.waveformVisible ? audio.maxY + detailBand.height : audio.minY
+        return NSRect(x: graph.minX, y: top + 4, width: graph.width, height: 30)
     }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -241,7 +252,7 @@ final class VideoTimelineView: NSView {
     }
 
     private func updateVolumeControls() {
-        audioControls.isHidden = !model.showWaveform
+        audioControls.isHidden = !model.waveformVisible
         let muted = model.edit.effectiveAudioVolume == 0
         let showSlider = volumeSlider.trackingGesture || (!muted && audioControlsHovered)
         audioControls.frame = NSRect(x: 3, y: audio.midY - 14, width: showSlider ? 132 : 26, height: 28)
@@ -334,7 +345,7 @@ final class VideoTimelineView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(p), drag == nil else { super.scrollWheel(with: event); return }
+        guard bounds.contains(p), !detailBand.contains(p), drag == nil else { super.scrollWheel(with: event); return }
         let horizontal = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
         let delta = horizontal ? event.scrollingDeltaX : event.scrollingDeltaY
         if event.modifierFlags.contains(.control) {
@@ -351,11 +362,13 @@ final class VideoTimelineView: NSView {
     }
 
     override func magnify(with event: NSEvent) {
-        zoom(by: Double(event.magnification) * 2, at: convert(event.locationInWindow, from: nil), timelineOnly: true)
+        let p = convert(event.locationInWindow, from: nil)
+        guard !detailBand.contains(p) else { return }
+        zoom(by: Double(event.magnification) * 2, at: p, timelineOnly: true)
     }
 
     private func interaction(at p: NSPoint) -> Drag? {
-        guard !model.loading, !model.session.saving, model.edit.duration > 0, bounds.contains(p) else { return nil }
+        guard !model.loading, !model.session.saving, model.edit.duration > 0, bounds.contains(p), !detailBand.contains(p) else { return nil }
         if model.showSpeedCurve, p.y < curveBottom {
             if let point = model.edit.points.filter({ $0.speed <= 1 + speedSpan && $0.time >= visibleStart && $0.time <= visibleEnd }).min(by: {
                 hypot(x($0.time) - p.x, y($0.speed) - p.y) < hypot(x($1.time) - p.x, y($1.speed) - p.y)
@@ -370,7 +383,7 @@ final class VideoTimelineView: NSView {
             if min(left, right) < 10 { return .autoTrim(start: left <= right) }
             return .scrub
         }
-        if !model.isAudioOnly, model.showWaveform, audio.contains(p) { return .scrub }
+        if !model.isAudioOnly, model.waveformVisible, audio.contains(p) { return .scrub }
         guard p.y >= strip.minY - 4, p.y <= strip.maxY + 4 else { return nil }
         for (cut, left) in visibleCutHandles {
             if cutHandle(cut, left: left).contains(p) { return left ? .cutStart(cut.id) : .cutEnd(cut.id) }
@@ -446,7 +459,8 @@ final class VideoTimelineView: NSView {
             NSGraphicsContext.restoreGraphicsState()
         }
         guard model.edit.duration > 0 else { return }
-        if model.showWaveform { drawAudio() }
+        if model.waveformVisible { drawAudio() }
+        for detail in trimDetails { drawTrimDetail(detail) }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: strip.insetBy(dx: -6, dy: -4)).addClip()
         if !model.isAudioOnly { drawFilmstrip() }
@@ -504,6 +518,10 @@ final class VideoTimelineView: NSView {
         NSBezierPath(rect: NSRect(x: graph.minX, y: 8, width: graph.width, height: strip.maxY - 8 + 3)).addClip()
         let playhead = NSBezierPath()
         playhead.move(to: NSPoint(x: x(model.position), y: 8))
+        if !model.isAudioOnly, model.showingTrimDetails {
+            playhead.line(to: NSPoint(x: x(model.position), y: audio.maxY))
+            playhead.move(to: NSPoint(x: x(model.position), y: strip.minY - 3))
+        }
         playhead.line(to: NSPoint(x: x(model.position), y: strip.maxY + 3))
         if model.isAudioOnly {
             NSColor.windowBackgroundColor.withAlphaComponent(0.75).setStroke()
@@ -521,13 +539,15 @@ final class VideoTimelineView: NSView {
         }
     }
 
-    private var trimArea: NSRect { model.showWaveform ? audio.union(strip) : strip }
+    private var trimArea: NSRect { model.waveformVisible ? audio.union(strip) : strip }
 
     private func drawAutoTrim(_ trim: AudioTrim) {
         let area = trimArea
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
-        NSBezierPath(rect: area.insetBy(dx: -6, dy: -3)).addClip()
+        let clip = NSBezierPath(rect: strip.insetBy(dx: -6, dy: -3))
+        if !model.isAudioOnly { clip.appendRect(audio) }
+        clip.addClip()
         for (marker, edge) in [(trim.start, model.edit.start), (trim.end, model.edit.end)] {
             guard let marker else { continue }
             let px = x(marker)
@@ -535,10 +555,10 @@ final class VideoTimelineView: NSView {
             NSRect(x: min(px, x(edge)), y: area.minY, width: abs(px - x(edge)), height: area.height).fill()
             NSColor.systemRed.setFill()
             NSRect(x: px - 1, y: area.minY - 3, width: 2, height: area.height + 6).fill()
-            let grip = NSRect(x: px - 5, y: area.midY - 12, width: 10, height: 24)
+            let grip = NSRect(x: px - 5, y: strip.midY - 12, width: 10, height: 24)
             NSBezierPath(roundedRect: grip, xRadius: 3, yRadius: 3).fill()
             NSColor.white.setFill()
-            NSRect(x: px - 1, y: area.midY - 6, width: 2, height: 12).fill()
+            NSRect(x: px - 1, y: strip.midY - 6, width: 2, height: 12).fill()
         }
     }
 
@@ -607,39 +627,101 @@ final class VideoTimelineView: NSView {
             model.waveformStatus.draw(at: NSPoint(x: audio.minX + 8, y: audio.midY - 6), withAttributes: attributes)
             return
         }
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(rect: audio).addClip()
-        NSColor.separatorColor.setFill()
-        NSRect(x: audio.minX, y: audio.midY, width: audio.width, height: 0.5).fill()
-        let bars = NSBezierPath()
-        let sourceWidth = min(audio.width, max(0, x(model.edit.duration) - audio.minX))
-        for pixel in 0..<Int(sourceWidth) {
-            let start = max(0, Int(time(audio.minX + Double(pixel)) / waveform.interval))
-            let end = min(waveform.peaks.count, max(start + 1, Int(ceil(time(audio.minX + Double(pixel + 1)) / waveform.interval))))
-            guard start < end else { continue }
-            let peak = waveform.peaks[start..<end].max() ?? 0
-            // Keep quiet speech visible while leaving a thin, continuous line through silence.
-            let amplitude = model.isAudioOnly ? (peak + sqrt(peak)) / 2 : sqrt(peak)
-            let height = max(model.isAudioOnly ? 1.5 : 0.5, Double(amplitude) * (audio.height - 8))
-            bars.appendRect(NSRect(x: audio.minX + Double(pixel), y: audio.midY - height / 2, width: 1, height: height))
+        drawWaveform(waveform, in: audio, start: visibleStart, duration: visibleDuration, compact: !model.isAudioOnly)
+    }
+
+    /// The two windows always cover one second of source time. Leave empty
+    /// space beyond the recording so even a cut near zero stays centered.
+    struct TrimDetail {
+        let frame: NSRect
+        let title: String
+        let edge: Double
+        let marker: Double?
+        var center: Double { marker ?? edge }
+        static let duration = 1.0
+        var start: Double { center - Self.duration / 2 }
+    }
+
+    var trimDetails: [TrimDetail] {
+        guard model.showingTrimDetails else { return [] }
+        let ranges = model.edit.retainedRanges
+        guard let first = ranges.first, let last = ranges.last else { return [] }
+        let band = detailBand
+        let width = max(1, (graph.width - 10) / 2)
+        let frame = NSRect(x: graph.minX, y: band.minY + Self.detailHeader, width: width,
+                           height: max(1, band.height - Self.detailHeader))
+        let trim = model.autoTrim
+        return [
+            TrimDetail(frame: frame, title: "Start", edge: first.lowerBound, marker: trim?.start),
+            TrimDetail(frame: frame.offsetBy(dx: width + 10, dy: 0), title: "End",
+                       edge: last.upperBound, marker: trim?.end)
+        ]
+    }
+
+    private func drawTrimDetail(_ detail: TrimDetail) {
+        guard let waveform = model.waveform else { return }
+        let rect = detail.frame
+        let label = detail.marker == nil ? detail.title + " · unchanged" : detail.title
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
+        label.draw(at: NSPoint(x: rect.minX, y: rect.minY - 16), withAttributes: attributes)
+        let time = VideoEditorView.time(detail.center)
+        time.draw(at: NSPoint(x: rect.midX - time.size(withAttributes: attributes).width / 2,
+                              y: rect.minY - 16), withAttributes: attributes)
+        NSColor.controlBackgroundColor.setFill()
+        NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+        drawWaveform(waveform, in: rect, start: detail.start, duration: TrimDetail.duration, compact: false)
+        if let marker = detail.marker {
+            let width = min(rect.width / 2, abs(marker - detail.edge) * rect.width / TrimDetail.duration)
+            NSColor.systemRed.withAlphaComponent(0.35).setFill()
+            NSRect(x: marker > detail.edge ? rect.midX - width : rect.midX,
+                   y: rect.minY, width: width, height: rect.height).fill()
         }
-        NSColor.systemTeal.withAlphaComponent(model.isAudioOnly ? 0.8 : 1).setFill()
+        (detail.marker == nil ? NSColor.secondaryLabelColor : NSColor.systemRed).setFill()
+        NSRect(x: rect.midX - 1, y: rect.minY, width: 2, height: rect.height).fill()
+    }
+
+    private func drawWaveform(_ waveform: AudioWaveform, in rect: NSRect, start: Double, duration: Double, compact: Bool) {
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(rect: rect).addClip()
+        let secondsPerPixel = duration / rect.width
+        func sourceX(_ time: Double) -> Double { rect.minX + (time - start) / secondsPerPixel }
+        let first = max(0, Int(floor(-start / secondsPerPixel)))
+        let last = min(Int(ceil(rect.width)), Int(ceil((model.edit.duration - start) / secondsPerPixel)))
+        guard first < last else { return }
+        NSColor.separatorColor.setFill()
+        NSRect(x: rect.minX + Double(first), y: rect.midY, width: Double(last - first), height: 0.5).fill()
+        let bars = NSBezierPath()
+        for pixel in first..<last {
+            let t = start + Double(pixel) * secondsPerPixel
+            let lower = max(0, Int(floor(t / waveform.interval)))
+            let upper = min(waveform.peaks.count, max(lower + 1, Int(ceil((t + secondsPerPixel) / waveform.interval))))
+            guard lower < upper else { continue }
+            let peak = waveform.peaks[lower..<upper].max() ?? 0
+            // Keep quiet speech visible while leaving a thin, continuous line through silence.
+            let amplitude = compact ? sqrt(peak) : (peak + sqrt(peak)) / 2
+            let height = max(compact ? 0.5 : 1.5, Double(amplitude) * (rect.height - 8))
+            bars.appendRect(NSRect(x: rect.minX + Double(pixel), y: rect.midY - height / 2, width: 1, height: height))
+        }
+        NSColor.systemTeal.withAlphaComponent(compact ? 1 : 0.8).setFill()
         bars.fill()
-        if model.isAudioOnly {
+        if !compact {
             NSColor.controlBackgroundColor.withAlphaComponent(0.35).setFill()
-            NSRect(x: audio.minX, y: audio.midY - 0.25, width: sourceWidth, height: 0.5).fill()
+            NSRect(x: rect.minX + Double(first), y: rect.midY - 0.25, width: Double(last - first), height: 0.5).fill()
         }
         NSColor.windowBackgroundColor.withAlphaComponent(0.7).setFill()
         for range in [0..<model.edit.start, model.edit.end..<model.edit.duration] + model.edit.cuts.map({ $0.start..<$0.end }) {
-            NSRect(x: x(range.lowerBound), y: audio.minY, width: x(range.upperBound) - x(range.lowerBound), height: audio.height).fill()
+            NSRect(x: sourceX(range.lowerBound), y: rect.minY, width: sourceX(range.upperBound) - sourceX(range.lowerBound), height: rect.height).fill()
         }
-        NSGraphicsContext.restoreGraphicsState()
     }
 
     override func mouseDown(with event: NSEvent) {
         guard !model.loading, !model.session.saving else { return }
         let location = convert(event.locationInWindow, from: nil)
-        guard location.x >= graph.minX else { return }
+        guard location.x >= graph.minX, !detailBand.contains(location) else { return }
         window?.makeFirstResponder(self)
         model.activate()
         model.session.pause()

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import Testing
-import VideoEditorCore
+@testable import VideoEditorCore
 @testable import VideoEditor
 
 @MainActor
@@ -94,6 +94,44 @@ struct TimelineViewportTests {
         views.forEach { $0.needsDisplay = false }
         try await waitForViewport(views, root: root)
         #expect((views[1].accessibilityValue() as? String)?.contains("time 0.00–20.00") == true)
+    }
+
+    @Test func videoTrimDetailsStayCenteredAndIgnoreTimelineGestures() throws {
+        let root = model(duration: 10)
+        defer { root.close() }
+        root.showWaveform = false
+        root.waveform = AudioWaveform(peaks: (0..<1000).map { (25..<975).contains($0) ? 1 : 0 }, interval: 0.01)
+        let lane = VideoTimelineView(model: root)
+        lane.frame = NSRect(x: 0, y: 0, width: 1054, height: 84 + VideoTimelineView.videoDetailHeight)
+        #expect(lane.trimDetails.isEmpty)
+        root.proposeAutoTrim()
+        #expect(root.waveformVisible)
+        let details = lane.trimDetails
+        try #require(details.count == 2)
+        #expect(details[0].frame.width == details[1].frame.width)
+        #expect(details[0].frame.maxX < details[1].frame.minX)
+        #expect(details[0].start < 0)
+        #expect(details[1].start + 1 > root.edit.duration)
+        for detail in details {
+            let marker = try #require(detail.marker)
+            #expect(abs(detail.start + 0.5 - marker) < 0.00001)
+        }
+        root.timelineZoom = 4
+        root.timelineStart = 3
+        for detail in lane.trimDetails {
+            let point = NSPoint(x: detail.frame.midX, y: detail.frame.midY)
+            lane.scrollWheel(with: try scrollEvent(at: point, y: -30, modifiers: .maskControl))
+            lane.scrollWheel(with: try scrollEvent(at: point, x: -40, y: 0))
+            #expect(root.timelineZoom == 4)
+            #expect(root.timelineStart == 3)
+        }
+        #expect(lane.trimDetails.map(\.start) == details.map(\.start))
+        root.adjustAutoTrim(start: true, to: 1.25)
+        #expect(lane.trimDetails.first?.start == 0.75)
+        #expect(lane.trimDetails.last?.start == details.last?.start)
+        root.confirmAutoTrim()
+        #expect(lane.trimDetails.isEmpty)
+        #expect(!root.waveformVisible)
     }
 
     @Test func horizontalScrollPansZoomedTimelineWithoutShift() throws {

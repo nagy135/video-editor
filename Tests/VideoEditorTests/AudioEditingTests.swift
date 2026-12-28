@@ -64,6 +64,16 @@ struct AudioEditingTests {
         #expect(find(NSSplitView.self, in: host) == nil)
         let lane = try #require(find(VideoTimelineView.self, in: host))
         #expect(lane.bounds.height > 300)
+        // The fixture only has an internal pause. Inspect both unchanged
+        // edges without adding an edit or changing the available row height.
+        model.proposeAutoTrim()
+        let details = lane.trimDetails
+        try #require(details.count == 2)
+        #expect(details.first?.center == 0)
+        #expect(details.last?.center == model.edit.duration)
+        #expect(details.allSatisfy { $0.marker == nil && lane.bounds.contains($0.frame) })
+        model.cancelAutoTrim()
+        #expect(lane.trimDetails.isEmpty)
         let bar = try #require(lane.subviews.compactMap { $0 as? NSScroller }.first)
         func event(_ fraction: CGFloat, offset: CGFloat = 0) throws -> NSEvent {
             let p = NSPoint(x: bar.frame.minX + bar.frame.width * fraction + offset, y: lane.bounds.midY)

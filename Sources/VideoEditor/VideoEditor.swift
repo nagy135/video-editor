@@ -137,7 +137,15 @@ final class VideoEditorModel: ObservableObject {
         }
     }
     let player = AVPlayer()
-    @Published var edit = VideoEdit(duration: 0)
+    @Published var edit = VideoEdit(duration: 0) {
+        didSet {
+            if edit.start != oldValue.start || edit.end != oldValue.end || edit.cuts != oldValue.cuts {
+                cancelAutoTrim()
+            }
+        }
+    }
+    @Published private(set) var autoTrim: AudioTrim?
+    @Published private(set) var nothingToTrim = false
     @Published var position = 0.0
     @Published var playing = false
     @Published var selected: UUID?
@@ -437,6 +445,8 @@ final class VideoEditorModel: ObservableObject {
     }
 
     var canExport: Bool { !closed && !loading && !saving && !outputTracks.isEmpty }
+    private var hasPendingAutoTrim: Bool { tracks.contains { $0.autoTrim != nil } }
+    var canSave: Bool { canExport && !hasPendingAutoTrim }
     var canCrop: Bool { !closed && !loading && !saving && cropFrameSize.width >= 2 && cropFrameSize.height >= 2 }
 
     func toggleCropEditing() {
@@ -631,8 +641,46 @@ final class VideoEditorModel: ObservableObject {
         seek(position)
     }
 
+    func proposeAutoTrim() {
+        guard !closed, !loading, !session.saving, pendingEdit == nil, let waveform else { return }
+        activate()
+        autoTrim = waveform.suggestedTrim(for: edit)
+        nothingToTrim = autoTrim == nil
+    }
+
+    func cancelAutoTrim() {
+        if autoTrim != nil { autoTrim = nil }
+        if nothingToTrim { nothingToTrim = false }
+    }
+
+    func adjustAutoTrim(start: Bool, to time: Double) {
+        guard var trim = autoTrim, !session.saving else { return }
+        let ranges = edit.retainedRanges
+        guard let first = ranges.first, let last = ranges.last else { return }
+        if start, trim.start != nil {
+            trim.start = max(first.lowerBound, min(time, (trim.end ?? last.upperBound) - 0.05))
+        } else if !start, trim.end != nil {
+            trim.end = min(last.upperBound, max(time, (trim.start ?? first.lowerBound) + 0.05))
+        }
+        // Never allow both markers to enclose only an existing gap.
+        let kept = (trim.start ?? first.lowerBound)..<(trim.end ?? last.upperBound)
+        guard ranges.contains(where: { $0.overlaps(kept) }) else { return }
+        autoTrim = trim
+    }
+
+    func confirmAutoTrim() {
+        guard !closed, !loading, !session.saving, pendingEdit == nil, let trim = autoTrim else { return }
+        activate()
+        beginEdit()
+        cancelAutoTrim()
+        if let start = trim.start { edit.start = start }
+        if let end = trim.end { edit.end = end }
+        endEdit()
+    }
+
     func resetEdits() {
         guard !closed, !loading, !session.saving else { return }
+        cancelAutoTrim()
         beginEdit()
         edit = VideoEdit(duration: edit.duration, audioMuted: !isAudioOnly)
         selected = nil
@@ -717,7 +765,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func save() {
-        guard canExport else { return }
+        guard canSave else { return }
         pause()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [audioOnlyOutput ? .mp3 : .mpeg4Movie]
@@ -953,7 +1001,7 @@ struct VideoEditorView: View {
                     Button("Save…", action: model.save)
                         .keyboardShortcut("s", modifiers: .command)
                         .modifier(EditorClickCursor())
-                        .disabled(!model.canExport)
+                        .disabled(!model.canSave)
                     Button {
                         Task { if await model.revealExport() { onFinish() } }
                     } label: {
@@ -961,7 +1009,7 @@ struct VideoEditorView: View {
                     }
                     .accessibilityLabel("Show export in Finder and close")
                     .modifier(EditorClickCursor())
-                    .disabled(!model.canExport)
+                    .disabled(!model.canSave)
                     Button {
                         Task { if await model.copyExport() { onFinish() } }
                     } label: {
@@ -970,7 +1018,7 @@ struct VideoEditorView: View {
                     .accessibilityLabel("Copy exported file and close")
                     .buttonStyle(.borderedProminent)
                     .modifier(EditorClickCursor())
-                    .disabled(!model.canExport)
+                    .disabled(!model.canSave)
                 }
             }.padding(6).background(.background)
                 .controlSize(.small)
@@ -1040,6 +1088,27 @@ private struct TrackTimelineRow: View {
                 }
                 Text("\(index + 1) · \(track.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
                 Spacer()
+                if let trim = track.autoTrim {
+                    Text("\(VideoEditorView.time(trim.start ?? track.edit.start)) – \(VideoEditorView.time(trim.end ?? track.edit.end))")
+                        .monospacedDigit()
+                        .fixedSize()
+                    Button(action: track.confirmAutoTrim) {
+                        Label("Confirm", systemImage: "checkmark")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if track.nothingToTrim {
+                    Text("Nothing to trim").foregroundStyle(.secondary)
+                }
+                // Keep Cancel under the pointer when the confirmation button appears.
+                Button {
+                    if track.autoTrim == nil { track.proposeAutoTrim() }
+                    else { track.cancelAutoTrim() }
+                } label: {
+                    Label(track.autoTrim == nil ? "Auto Trim" : "Cancel",
+                          systemImage: track.autoTrim == nil ? "scissors" : "xmark")
+                        .frame(width: 64)
+                }
+                .disabled(track.waveform == nil || track.edit.retainedRanges.isEmpty)
                 Button {
                     track.activate()
                     track.showSpeedCurve.toggle()

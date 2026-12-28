@@ -42,7 +42,7 @@ private final class HoverAudioControl: NSView {
 final class VideoTimelineView: NSView {
     private let model: VideoEditorModel
     private var sessionSubscription: AnyCancellable?
-    private enum Drag { case start, end, scrub, point(UUID), cutStart(UUID), cutEnd(UUID), gap(UUID), create(Double) }
+    private enum Drag { case start, end, autoTrim(start: Bool), scrub, point(UUID), cutStart(UUID), cutEnd(UUID), gap(UUID), create(Double) }
     private var drag: Drag?
     private var creationEdit: VideoEdit?
     private var edited = false
@@ -269,7 +269,7 @@ final class VideoTimelineView: NSView {
 
     private func updateJoinButton() {
         let id = hoveredGap ?? model.selectedCut
-        guard drag == nil, !model.loading, !model.saving, let id,
+        guard drag == nil, model.autoTrim == nil, !model.loading, !model.saving, let id,
               let range = model.gapRange(containing: id) else {
             joinButton.isHidden = true
             joinGapID = nil
@@ -364,6 +364,12 @@ final class VideoTimelineView: NSView {
             }
             return nil // Empty graph space creates a point.
         }
+        if let trim = model.autoTrim, trimArea.insetBy(dx: -6, dy: -4).contains(p) {
+            let left = trim.start.map { abs(x($0) - p.x) } ?? .infinity
+            let right = trim.end.map { abs(x($0) - p.x) } ?? .infinity
+            if min(left, right) < 10 { return .autoTrim(start: left <= right) }
+            return .scrub
+        }
         if !model.isAudioOnly, model.showWaveform, audio.contains(p) { return .scrub }
         guard p.y >= strip.minY - 4, p.y <= strip.maxY + 4 else { return nil }
         for (cut, left) in visibleCutHandles {
@@ -380,7 +386,7 @@ final class VideoTimelineView: NSView {
         guard !model.loading, !model.session.saving, model.edit.duration > 0 else { NSCursor.arrow.set(); return }
         if let drag {
             switch drag {
-            case .start, .end, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
+            case .start, .end, .autoTrim, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
             case .point, .scrub: NSCursor.closedHand.set()
             case .gap, .create: NSCursor.crosshair.set()
             }
@@ -388,7 +394,7 @@ final class VideoTimelineView: NSView {
         }
         guard bounds.contains(p) else { NSCursor.arrow.set(); return }
         switch interaction(at: p) {
-        case .start, .end, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
+        case .start, .end, .autoTrim, .cutStart, .cutEnd: NSCursor.resizeLeftRight.set()
         case .point, .scrub: NSCursor.openHand.set()
         case .gap, .create: NSCursor.crosshair.set()
         case nil: (model.showSpeedCurve && p.y < curveBottom ? NSCursor.crosshair : NSCursor.arrow).set()
@@ -471,7 +477,7 @@ final class VideoTimelineView: NSView {
             NSRect(x: rect.minX, y: rect.minY, width: 2, height: rect.height).fill()
             NSRect(x: rect.maxX - 2, y: rect.minY, width: 2, height: rect.height).fill()
         }
-        for (cut, left) in visibleCutHandles {
+        for (cut, left) in visibleCutHandles where model.autoTrim == nil {
             let handle = cutHandle(cut, left: left)
             let boundary = left ? cut.start : cut.end
             let segmentFocused = model.selectedSegment.map { left ? $0.upperBound == boundary : $0.lowerBound == boundary } ?? false
@@ -483,7 +489,7 @@ final class VideoTimelineView: NSView {
         let ranges = model.edit.retainedRanges
         let outerHandles = [ranges.first?.lowerBound == model.edit.start ? model.edit.start : nil,
                             ranges.last?.upperBound == model.edit.end ? model.edit.end : nil].compactMap { $0 }
-        for t in outerHandles {
+        for t in outerHandles where model.autoTrim == nil {
             let handle = NSRect(x: x(t) - 5, y: strip.minY - 3, width: 10, height: strip.height + 6)
             let segmentFocused = model.selectedSegment.map { t == model.edit.start ? $0.lowerBound == t : $0.upperBound == t } ?? false
             let dragging = (t == model.edit.start && isDraggingStart) || (t == model.edit.end && isDraggingEnd)
@@ -493,6 +499,7 @@ final class VideoTimelineView: NSView {
             NSRect(x: x(t) - 1, y: strip.midY - 6, width: 2, height: 12).fill()
         }
         NSGraphicsContext.restoreGraphicsState()
+        if let trim = model.autoTrim { drawAutoTrim(trim) }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: NSRect(x: graph.minX, y: 8, width: graph.width, height: strip.maxY - 8 + 3)).addClip()
         let playhead = NSBezierPath()
@@ -511,6 +518,27 @@ final class VideoTimelineView: NSView {
             let t = visibleStart + visibleDuration * Double(index) / 4
             let text = String(format: visibleDuration < 5 ? "%.2fs" : "%.1fs", t)
             text.draw(at: NSPoint(x: min(graph.maxX - 30, x(t)), y: 1 + 100 * curveExpansion), withAttributes: labelAttributes)
+        }
+    }
+
+    private var trimArea: NSRect { model.showWaveform ? audio.union(strip) : strip }
+
+    private func drawAutoTrim(_ trim: AudioTrim) {
+        let area = trimArea
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSBezierPath(rect: area.insetBy(dx: -6, dy: -3)).addClip()
+        for (marker, edge) in [(trim.start, model.edit.start), (trim.end, model.edit.end)] {
+            guard let marker else { continue }
+            let px = x(marker)
+            NSColor.systemRed.withAlphaComponent(0.35).setFill()
+            NSRect(x: min(px, x(edge)), y: area.minY, width: abs(px - x(edge)), height: area.height).fill()
+            NSColor.systemRed.setFill()
+            NSRect(x: px - 1, y: area.minY - 3, width: 2, height: area.height + 6).fill()
+            let grip = NSRect(x: px - 5, y: area.midY - 12, width: 10, height: 24)
+            NSBezierPath(roundedRect: grip, xRadius: 3, yRadius: 3).fill()
+            NSColor.white.setFill()
+            NSRect(x: px - 1, y: area.midY - 6, width: 2, height: 12).fill()
         }
     }
 
@@ -642,6 +670,10 @@ final class VideoTimelineView: NSView {
         } else {
             drag = interaction(at: p)
             switch drag {
+            case .autoTrim(let start):
+                if let marker = start ? model.autoTrim?.start : model.autoTrim?.end {
+                    cutDragOffset = time(p.x) - marker
+                }
             case .cutStart(let id), .cutEnd(let id):
                 let left: Bool
                 if case .cutStart = drag { left = true } else { left = false }
@@ -656,6 +688,7 @@ final class VideoTimelineView: NSView {
                 model.selected = nil
                 model.selectedSegment = nil
             case .scrub:
+                guard model.autoTrim == nil else { break }
                 if strip.contains(p), !model.edit.retainedRanges.contains(where: { $0.contains(time(p.x)) }) {
                     creationEdit = model.edit
                     drag = .create(time(p.x))
@@ -689,6 +722,8 @@ final class VideoTimelineView: NSView {
     private func apply(_ p: NSPoint) {
         let t = time(p.x)
         switch drag {
+        case .autoTrim(let start):
+            model.adjustAutoTrim(start: start, to: t - cutDragOffset)
         case .start:
             let end = model.edit.retainedRanges.first?.upperBound ?? model.edit.end
             model.edit.start = min(t, end - min(0.05, end - model.edit.start))

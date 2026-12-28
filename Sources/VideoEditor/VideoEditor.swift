@@ -164,6 +164,7 @@ final class VideoEditorModel: ObservableObject {
     @Published private var pendingEdit: EditSnapshot?
     @Published var zoomResetToken = 0
     @Published var viewportZoomed = false
+    @Published var trimDetailSpans = (start: 1.0, end: 1.0)
     @Published var sizeText = "Loading…"
     @Published var error: String?
     @Published var loading = true
@@ -643,6 +644,18 @@ final class VideoEditorModel: ObservableObject {
         seek(position)
     }
 
+    var canResetZoom: Bool { viewportZoomed || tracks.contains { $0.trimDetailSpans != (1, 1) } }
+
+    func resetZoom() {
+        timelineZoom = 1
+        timelineStart = 0
+        for track in tracks {
+            track.viewportZoomed = false
+            track.trimDetailSpans = (1, 1)
+            track.zoomResetToken += 1
+        }
+    }
+
     func proposeAutoTrim() {
         guard !closed, !loading, !session.saving, pendingEdit == nil, let waveform else { return }
         activate()
@@ -651,6 +664,7 @@ final class VideoEditorModel: ObservableObject {
     }
 
     func cancelAutoTrim() {
+        if trimDetailSpans != (1, 1) { trimDetailSpans = (1, 1) }
         if autoTrim != nil { autoTrim = nil }
         if nothingToTrim { nothingToTrim = false }
     }
@@ -984,16 +998,12 @@ struct VideoEditorView: View {
                         .disabled(!model.canCrop && !model.cropEditing)
                     }
                     Spacer()
-                    Button {
-                        model.timelineZoom = 1
-                        model.timelineStart = 0
-                        model.tracks.forEach { $0.viewportZoomed = false; $0.zoomResetToken += 1 }
-                    } label: {
+                    Button(action: model.resetZoom) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     .accessibilityLabel("Reset zoom")
                     .modifier(EditorClickCursor())
-                    .disabled(!model.viewportZoomed)
+                    .disabled(!model.canResetZoom)
                     Button(action: model.activeTrack.resetEdits) {
                         Image(systemName: "arrow.counterclockwise")
                     }

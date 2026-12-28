@@ -96,7 +96,7 @@ struct TimelineViewportTests {
         #expect((views[1].accessibilityValue() as? String)?.contains("time 0.00–20.00") == true)
     }
 
-    @Test func videoTrimDetailsStayCenteredAndIgnoreTimelineGestures() throws {
+    @Test func videoTrimDetailsZoomIndependentlyAndStayCentered() throws {
         let root = model(duration: 10)
         defer { root.close() }
         root.showWaveform = false
@@ -118,20 +118,66 @@ struct TimelineViewportTests {
         }
         root.timelineZoom = 4
         root.timelineStart = 3
-        for detail in lane.trimDetails {
-            let point = NSPoint(x: detail.frame.midX, y: detail.frame.midY)
-            lane.scrollWheel(with: try scrollEvent(at: point, y: -30, modifiers: .maskControl))
-            lane.scrollWheel(with: try scrollEvent(at: point, x: -40, y: 0))
-            #expect(root.timelineZoom == 4)
-            #expect(root.timelineStart == 3)
+        let left = NSPoint(x: details[0].frame.minX + 20, y: details[0].frame.midY)
+        let right = NSPoint(x: details[1].frame.maxX - 20, y: details[1].frame.midY)
+        let proposal = root.autoTrim
+        lane.scrollWheel(with: try scrollEvent(at: left, y: -30))
+        let zoomed = lane.trimDetails[0]
+        #expect(abs(zoomed.duration - exp(-0.36)) < 0.00001)
+        #expect(lane.trimDetails[1].duration == 1)
+        lane.scrollWheel(with: try scrollEvent(at: right, y: 60, modifiers: .maskControl))
+        let widened = lane.trimDetails[1]
+        #expect(abs(widened.duration - exp(0.72)) < 0.00001)
+        #expect(widened.start + widened.duration > root.edit.duration)
+        for point in [left, right] {
+            lane.scrollWheel(with: try scrollEvent(at: point, x: -40, y: 2))
+            lane.scrollWheel(with: try scrollEvent(at: point, y: -40, modifiers: .maskShift))
         }
-        #expect(lane.trimDetails.map(\.start) == details.map(\.start))
+        #expect(lane.trimDetails.map(\.duration) == [zoomed.duration, widened.duration])
+        for detail in lane.trimDetails {
+            #expect(abs(detail.start + detail.duration / 2 - detail.center) < 0.00001)
+        }
+        #expect(root.timelineZoom == 4)
+        #expect(root.timelineStart == 3)
+        #expect(root.autoTrim == proposal)
+        #expect(!root.canUndo)
         root.adjustAutoTrim(start: true, to: 1.25)
-        #expect(lane.trimDetails.first?.start == 0.75)
-        #expect(lane.trimDetails.last?.start == details.last?.start)
+        #expect(lane.trimDetails.first?.start == 1.25 - zoomed.duration / 2)
+        #expect(lane.trimDetails.last?.start == widened.start)
+        root.resetZoom()
+        #expect(lane.trimDetails.map(\.duration) == [1, 1])
+        #expect(lane.trimDetails.first?.center == 1.25)
+        #expect(!root.canResetZoom)
         root.confirmAutoTrim()
         #expect(lane.trimDetails.isEmpty)
         #expect(!root.waveformVisible)
+    }
+
+    @Test func trimDetailZoomPadsBothEdgesAndResetsBetweenPreviews() throws {
+        let root = model(duration: 10)
+        defer { root.close() }
+        root.waveform = AudioWaveform(peaks: (0..<1000).map { (200..<800).contains($0) ? 1 : 0 }, interval: 0.01)
+        root.proposeAutoTrim()
+        let lane = VideoTimelineView(model: root)
+        lane.frame = NSRect(x: 0, y: 0, width: 1054, height: 84 + VideoTimelineView.videoDetailHeight)
+        let details = lane.trimDetails
+        try #require(details.count == 2)
+        for detail in details {
+            let point = NSPoint(x: detail.frame.midX, y: detail.frame.midY)
+            for _ in 0..<4 { lane.scrollWheel(with: try scrollEvent(at: point, y: 100)) }
+        }
+        #expect(root.canResetZoom)
+        #expect(lane.trimDetails.map(\.duration) == [20, 20])
+        #expect(lane.trimDetails[0].start < 0)
+        #expect(lane.trimDetails[1].start + 20 > root.edit.duration)
+        let left = NSPoint(x: details[0].frame.midX, y: details[0].frame.midY)
+        for _ in 0..<6 { lane.scrollWheel(with: try scrollEvent(at: left, y: -100)) }
+        #expect(lane.trimDetails.map(\.duration) == [0.1, 20])
+        #expect(lane.trimDetails.map(\.center) == details.map(\.center))
+        root.cancelAutoTrim()
+        #expect(!root.canResetZoom)
+        root.proposeAutoTrim()
+        #expect(lane.trimDetails.map(\.duration) == [1, 1])
     }
 
     @Test func trimConnectorsTrackSourceTimeAndClipAtViewportEdges() throws {
@@ -144,6 +190,12 @@ struct TimelineViewportTests {
         #expect(left.width == 60)
         #expect(right.maxX == overview.maxX)
         #expect(right.width == 60)
+        var wide = start
+        wide.duration = 4
+        let padded = try #require(wide.sourceFrame(in: overview, visible: 0...10))
+        #expect(padded.minX == overview.minX)
+        #expect(padded.width == 180)
+        #expect(wide.start == -1.75)
         let zoomed = try #require(end.sourceFrame(in: overview, visible: 8...12))
         #expect(zoomed.midX == overview.minX + 350)
         #expect(zoomed.width == 200)

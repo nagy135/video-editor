@@ -343,14 +343,32 @@ final class VideoTimelineView: NSView {
         updateCursor(at: p)
     }
 
+    private func zoomDetail(_ detail: AutoTrimDetail, by amount: Double) {
+        // The cut stays centered even when the window extends past the source.
+        let limit = max(1, 2 * model.edit.duration)
+        let span = max(0.1, min(limit, detail.duration * exp(-amount)))
+        guard span.isFinite, span != detail.duration else { return }
+        if detail.isStart { model.trimDetailSpans.start = span }
+        else { model.trimDetailSpans.end = span }
+        needsDisplay = true
+    }
+
     override func scrollWheel(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(p), !detailBand.contains(p), drag == nil else { super.scrollWheel(with: event); return }
+        guard bounds.contains(p), drag == nil else { super.scrollWheel(with: event); return }
         let horizontal = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
         let delta = horizontal ? event.scrollingDeltaX : event.scrollingDeltaY
-        if event.modifierFlags.contains(.control) {
-            let sensitivity = event.hasPreciseScrollingDeltas ? 0.012 : 0.12
-            zoom(by: max(-1, min(1, -Double(delta) * sensitivity)), at: p, timelineOnly: true)
+        let sensitivity = event.hasPreciseScrollingDeltas ? 0.012 : 0.12
+        let amount = max(-1, min(1, -Double(delta) * sensitivity))
+        if detailBand.contains(p) {
+            guard let detail = trimDetails.first(where: { $0.frame.contains(p) }) else {
+                super.scrollWheel(with: event)
+                return
+            }
+            guard !horizontal, !event.modifierFlags.contains(.shift) else { return }
+            zoomDetail(detail, by: amount)
+        } else if event.modifierFlags.contains(.control) {
+            zoom(by: amount, at: p, timelineOnly: true)
         } else if event.modifierFlags.contains(.shift) || (horizontal && timeZoom > 1) {
             visibleStart = min(max(0, model.timelineDuration - visibleDuration),
                                max(0, visibleStart - delta / graph.width * visibleDuration))
@@ -363,8 +381,13 @@ final class VideoTimelineView: NSView {
 
     override func magnify(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        guard !detailBand.contains(p) else { return }
-        zoom(by: Double(event.magnification) * 2, at: p, timelineOnly: true)
+        let amount = Double(event.magnification) * 2
+        if detailBand.contains(p) {
+            guard drag == nil, let detail = trimDetails.first(where: { $0.frame.contains(p) }) else { return }
+            zoomDetail(detail, by: amount)
+        } else {
+            zoom(by: amount, at: p, timelineOnly: true)
+        }
     }
 
     private func interaction(at p: NSPoint) -> Drag? {
@@ -640,9 +663,10 @@ final class VideoTimelineView: NSView {
         let frame = NSRect(x: graph.minX, y: band.minY + connectorHeight, width: width,
                            height: max(1, band.height - connectorHeight - (model.isAudioOnly ? 0 : 6)))
         return [
-            AutoTrimDetail(frame: frame, isStart: true, edge: first.lowerBound, marker: model.autoTrim?.start),
+            AutoTrimDetail(frame: frame, isStart: true, edge: first.lowerBound,
+                           marker: model.autoTrim?.start, duration: model.trimDetailSpans.start),
             AutoTrimDetail(frame: frame.offsetBy(dx: width + gap, dy: 0), isStart: false,
-                           edge: last.upperBound, marker: model.autoTrim?.end)
+                           edge: last.upperBound, marker: model.autoTrim?.end, duration: model.trimDetailSpans.end)
         ]
     }
 
@@ -655,7 +679,7 @@ final class VideoTimelineView: NSView {
                 detail.drawConnector(from: source)
             }
             detail.draw { rect in
-                drawWaveform(waveform, in: rect, start: detail.start, duration: AutoTrimDetail.duration, compact: false)
+                drawWaveform(waveform, in: rect, start: detail.start, duration: detail.duration, compact: false)
             }
         }
     }

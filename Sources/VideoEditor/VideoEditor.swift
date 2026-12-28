@@ -840,7 +840,6 @@ struct VideoEditorView: View {
                     HStack(spacing: 6) {
                         Text("\(Self.time(model.position)) / \(Self.time(model.outputDuration))")
                             .monospacedDigit()
-                            .help("Source position / edited duration")
                         Spacer()
                         Text(model.saving ? "Exporting…" : model.sizeText).monospacedDigit()
 
@@ -855,7 +854,6 @@ struct VideoEditorView: View {
                         .buttonStyle(.plain)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                         .accessibilityLabel("Play from start")
-                        .help("Play from the beginning of the edit")
                         .modifier(EditorClickCursor())
                         .disabled(!model.canExport)
                         Button(action: model.togglePlayback) {
@@ -868,7 +866,6 @@ struct VideoEditorView: View {
                         .buttonStyle(.plain)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
                         .accessibilityLabel(model.playing ? "Pause" : "Play")
-                        .help(model.playing ? "Pause (Space)" : "Play (Space)")
                         .keyboardShortcut(.space, modifiers: [])
                         .modifier(EditorClickCursor())
                         .disabled(!model.playing && !model.canExport)
@@ -897,13 +894,11 @@ struct VideoEditorView: View {
                     Button(action: model.addEmptyTrack) {
                         Label("Add Track", systemImage: "plus")
                     }
-                    .help("Add an empty track from the selected source. Drag in it to create a segment or paste another file.")
                     .disabled(model.loading || model.saving)
                     Button(action: model.activeTrack.addCut) {
                         Label("Add Cut", systemImage: "scissors")
                     }
                     .keyboardShortcut("c", modifiers: [])
-                    .help("Split the selected track at the playhead (C). Drag the handles apart to trim.")
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
                     Button(action: model.undoEditorEdit) {
@@ -911,7 +906,6 @@ struct VideoEditorView: View {
                     }
                     .keyboardShortcut("u", modifiers: [])
                     .accessibilityLabel("Undo edit")
-                    .help("Undo the latest edit (U)")
                     .modifier(EditorClickCursor())
                     .disabled(!model.canUndoEditorEdit)
                     Button(action: model.activeTrack.deleteSelectedSegment) {
@@ -919,7 +913,6 @@ struct VideoEditorView: View {
                     }
                     .keyboardShortcut("d", modifiers: [])
                     .accessibilityLabel("Delete selected segment")
-                    .help("Delete the highlighted segment (D or X); U undoes it")
                     .modifier(EditorClickCursor())
                     .disabled(!model.activeTrack.canDeleteSegment)
                     if let point = model.activeTrack.edit.points.first(where: { $0.id == model.activeTrack.selected }) {
@@ -928,7 +921,6 @@ struct VideoEditorView: View {
                             Image(systemName: "trash")
                         }
                         .accessibilityLabel("Remove speed point")
-                        .help("Remove speed point")
                         .disabled(model.saving)
                         .modifier(EditorClickCursor())
                     }
@@ -937,7 +929,6 @@ struct VideoEditorView: View {
                             Label(model.cropEditing ? "Cropping" : "Crop", systemImage: model.crop == nil ? "crop" : "crop.rotate")
                         }
                         .keyboardShortcut("r", modifiers: [])
-                        .help("Crop the entire video (R)")
                         .foregroundStyle(model.cropEditing ? Color.accentColor : Color.primary)
                         .modifier(EditorClickCursor())
                         .disabled(!model.canCrop && !model.cropEditing)
@@ -951,18 +942,15 @@ struct VideoEditorView: View {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                     }
                     .accessibilityLabel("Reset zoom")
-                    .help("Reset speed and timeline zoom")
                     .modifier(EditorClickCursor())
                     .disabled(!model.viewportZoomed)
                     Button(action: model.activeTrack.resetEdits) {
                         Image(systemName: "arrow.counterclockwise")
                     }
                     .accessibilityLabel("Reset edits")
-                    .help("Reset edits")
                     .modifier(EditorClickCursor())
                     .disabled(model.loading || model.saving)
                     Button("Save…", action: model.save)
-                        .help("Save the edit to a new location and keep editing (⌘S)")
                         .keyboardShortcut("s", modifiers: .command)
                         .modifier(EditorClickCursor())
                         .disabled(!model.canExport)
@@ -972,7 +960,6 @@ struct VideoEditorView: View {
                         Image(systemName: "folder")
                     }
                     .accessibilityLabel("Show export in Finder and close")
-                    .help("Export beside the original, show in Finder, and close the editor")
                     .modifier(EditorClickCursor())
                     .disabled(!model.canExport)
                     Button {
@@ -981,7 +968,6 @@ struct VideoEditorView: View {
                         Image(systemName: "doc.on.clipboard")
                     }
                     .accessibilityLabel("Copy exported file and close")
-                    .help("Copy the exported file to the clipboard and close the editor")
                     .buttonStyle(.borderedProminent)
                     .modifier(EditorClickCursor())
                     .disabled(!model.canExport)
@@ -1051,7 +1037,6 @@ private struct TrackTimelineRow: View {
                     } label: {
                         Label("Audio", systemImage: track.showWaveform ? "chevron.down" : "chevron.right")
                     }
-                    .help("Show or hide this track's audio levels")
                 }
                 Text("\(index + 1) · \(track.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
                 Spacer()
@@ -1061,7 +1046,6 @@ private struct TrackTimelineRow: View {
                 } label: {
                     Label("Speed", systemImage: "speedometer")
                 }
-                .help("Show or hide this track's speed curve")
             }
             .font(.system(size: 10))
             .controlSize(.mini)

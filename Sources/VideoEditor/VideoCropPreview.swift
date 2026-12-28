@@ -70,7 +70,6 @@ struct VideoCropPreview: View {
                 Button("\(Int((zoom.scale * 100).rounded()))%") {
                     zoom = CropPreviewZoom()
                 }
-                .help("Fit the full frame in the preview")
                 .accessibilityLabel("Reset preview zoom")
             }
             Text(dimensions)
@@ -82,7 +81,6 @@ struct VideoCropPreview: View {
                 model.setCrop(nil)
             }
             .disabled(model.crop == nil)
-            .help("Restore the full frame")
             Button("Done", action: model.toggleCropEditing)
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [])

@@ -202,9 +202,11 @@ struct SegmentEditingTests {
         let view = VideoTimelineView(model: model)
         view.frame = NSRect(x: 0, y: 0, width: 1000, height: 136)
         view.refreshViewport()
-        let buttons = view.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden && $0.toolTip?.contains("join surrounding") == true }
+        let buttons = view.subviews.compactMap { $0 as? NSButton }.filter { !$0.isHidden }
         #expect(buttons.count == 1)
         let button = try #require(buttons.first)
+        #expect(button.accessibilityLabel() == "Restore and join segments")
+        #expect(button.toolTip == nil)
         button.performClick(nil)
         #expect(model.edit.retainedRanges == [0..<12])
         #expect(model.selectedSegment == 0..<12)

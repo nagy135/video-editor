@@ -160,7 +160,6 @@ final class VideoTimelineView: NSView {
         joinButton.bezelStyle = .rounded
         joinButton.controlSize = .small
         joinButton.setAccessibilityLabel("Restore and join segments")
-        joinButton.toolTip = "Restore the gap and join surrounding segments (U undoes)"
         joinButton.target = self
         joinButton.action = #selector(joinSelectedGap)
         joinButton.isHidden = true
@@ -193,7 +192,6 @@ final class VideoTimelineView: NSView {
             .sink { [weak self] in
                 MainActor.assumeIsolated { self?.refreshViewport() }
             }
-        toolTip = "Drag to scrub or drag the ends to trim. Press C to split, then drag the handles apart to remove a section. Click a segment and press D or X to delete it. Drag in a gap to restore a segment or click the join button to restore the gap. Press U to undo. Control-scroll or pinch to zoom. Slide two fingers sideways or Shift-scroll to pan. Click the speed graph to add speed points from 1× to 10×."
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -254,9 +252,7 @@ final class VideoTimelineView: NSView {
         muteButton.image = NSImage(systemSymbolName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill",
                                   accessibilityDescription: muted ? "Unmute output" : "Mute output")
         muteButton.setAccessibilityLabel(muted ? "Unmute output" : "Mute output")
-        muteButton.toolTip = muted ? "Unmute output audio" : "Mute output audio completely"
         if !volumeSlider.trackingGesture { volumeSlider.doubleValue = Double(model.edit.effectiveAudioVolume) }
-        volumeSlider.toolTip = "Output volume: \(Int(model.edit.effectiveAudioVolume * 100))%"
         volumeSlider.isEnabled = !model.loading && !model.saving
         muteButton.isEnabled = volumeSlider.isEnabled
     }

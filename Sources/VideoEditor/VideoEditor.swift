@@ -11,7 +11,7 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
     private let onClose: () -> Void
     private var loadTask: Task<Void, Never>?
 
-    init(url: URL, onClose: @escaping () -> Void) {
+    init(url: URL, sizeLimiter: VideoSizeLimiter?, onClose: @escaping () -> Void) {
         model = VideoEditorModel(url: url)
         self.onClose = onClose
         // The extension only hints at initial window size. The asset's tracks decide the editor mode.
@@ -23,7 +23,7 @@ final class VideoEditor: NSWindowController, NSWindowDelegate {
         window.minSize = NSSize(width: 760, height: audioFile ? 280 : 420)
         window.isReleasedWhenClosed = false
         super.init(window: window)
-        window.contentView = NSHostingView(rootView: VideoEditorView(model: model, onFinish: { [weak self] in
+        window.contentView = NSHostingView(rootView: VideoEditorView(model: model, sizeLimiter: sizeLimiter, onFinish: { [weak self] in
             self?.close()
         }))
         window.delegate = self
@@ -763,6 +763,28 @@ final class VideoEditorModel: ObservableObject {
         }
     }
 
+    func exportToSizeLimiter(open: (URL) async throws -> Void) async -> Bool {
+        guard canSave, !audioOnlyOutput else { return false }
+        pause()
+        let destination: URL
+        do {
+            destination = try await exportVideo()
+        } catch {
+            self.error = "Could not export the edit: \(error.localizedDescription)"
+            return false
+        }
+
+        saving = true
+        defer { saving = false }
+        do {
+            try await open(destination)
+            return !closed
+        } catch {
+            self.error = "Saved \(destination.lastPathComponent) beside the original, but could not open Video Size Limiter: \(error.localizedDescription)"
+            return false
+        }
+    }
+
     func copyExport(to pasteboard: NSPasteboard = .general) async -> Bool {
         pause()
         do {
@@ -868,6 +890,7 @@ private struct EditorClickCursor: ViewModifier {
 
 struct VideoEditorView: View {
     @ObservedObject var model: VideoEditorModel
+    var sizeLimiter: VideoSizeLimiter?
     let onFinish: () -> Void
     var body: some View {
         Group {
@@ -1022,6 +1045,20 @@ struct VideoEditorView: View {
                     .accessibilityLabel("Show export in Finder and close")
                     .modifier(EditorClickCursor())
                     .disabled(!model.canSave)
+                    if let sizeLimiter, !model.audioOnlyOutput {
+                        Button {
+                            Task { if await model.exportToSizeLimiter(open: sizeLimiter.open) { onFinish() } }
+                        } label: {
+                            Image(nsImage: sizeLimiter.icon)
+                                .renderingMode(.original)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 20, height: 20)
+                        }
+                        .accessibilityLabel("Export to Video Size Limiter and close")
+                        .modifier(EditorClickCursor())
+                        .disabled(!model.canSave)
+                    }
                     Button {
                         Task { if await model.copyExport() { onFinish() } }
                     } label: {

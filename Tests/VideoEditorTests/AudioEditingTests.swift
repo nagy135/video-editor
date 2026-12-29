@@ -38,6 +38,8 @@ struct AudioEditingTests {
         await model.load()
         #expect(model.error == nil)
         #expect(model.audioOnlySession)
+        let sent = await model.exportToSizeLimiter { _ in Issue.record("Sent audio to the video limiter") }
+        #expect(!sent)
         #expect(model.player.volume == 1)
         #expect(model.thumbnails.isEmpty)
         #expect(!model.canCrop)

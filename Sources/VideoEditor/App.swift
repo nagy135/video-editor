@@ -26,6 +26,7 @@ struct VideoEditorApp {
 @MainActor
 final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let paths: [String]
+    private let sizeLimiter = VideoSizeLimiter.installed()
     private var editors: [UUID: VideoEditor] = [:]
     private var welcome: WelcomeWindow?
     private var hasFinishedLaunching = false
@@ -100,7 +101,7 @@ final class EditorAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func open(_ url: URL) {
         let id = UUID()
         welcome?.window?.orderOut(nil)
-        editors[id] = VideoEditor(url: url) { [weak self] in
+        editors[id] = VideoEditor(url: url, sizeLimiter: sizeLimiter) { [weak self] in
             guard let self else { return }
             self.editors[id] = nil
         }

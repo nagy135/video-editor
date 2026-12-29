@@ -29,6 +29,50 @@ struct ExportActionTests {
         #expect(!FileManager.default.fileExists(atPath: render.path))
     }
 
+    @Test func sizeLimiterDiscoveryIgnoresBuildsAndRemovedApps() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let apps = root.appendingPathComponent("Applications")
+        let build = root.appendingPathComponent("build/Limiter.app")
+        let installed = apps.appendingPathComponent("Tools/Renamed.app")
+        let candidates = [build, installed]
+        try FileManager.default.createDirectory(at: build, withIntermediateDirectories: true)
+        #expect(VideoSizeLimiter.installation(in: candidates, applicationDirectories: [apps]) == nil)
+        try FileManager.default.createDirectory(at: installed, withIntermediateDirectories: true)
+        #expect(VideoSizeLimiter.installation(in: candidates, applicationDirectories: [apps]) == installed)
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["VIDEO_EDITOR_TEST_FIXTURE"] != nil))
+    func sizeLimiterReceivesEditedVideoAndFailedOpenKeepsExport() async throws {
+        let input = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VIDEO_EDITOR_TEST_FIXTURE"]!)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("My clip.mp4")
+        try FileManager.default.copyItem(at: input, to: source)
+        let model = VideoEditorModel(url: source)
+        await model.load()
+        model.edit.end = 2
+        model.changed()
+
+        let failed = await model.exportToSizeLimiter { _ in throw CocoaError(.fileNoSuchFile) }
+        #expect(!failed)
+        #expect(model.error?.contains("My clip-edited.mp4") == true)
+        #expect(model.canSave)
+        var opened: URL?
+        let success = await model.exportToSizeLimiter { video in
+            #expect(!model.canSave)
+            opened = video
+        }
+        #expect(success)
+        model.close()
+        let video = try #require(opened)
+        #expect(video.lastPathComponent == "My clip-edited-2.mp4")
+        let duration = try await AVURLAsset(url: video).load(.duration).seconds
+        #expect(abs(duration - 2) < 0.06)
+        #expect(try Data(contentsOf: video) == Data(contentsOf: directory.appendingPathComponent("My clip-edited.mp4")))
+    }
+
     @Test func clipboardContainsAFileThatSurvivesEditorClose() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

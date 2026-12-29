@@ -14,7 +14,7 @@ struct MP3Export: @unchecked Sendable {
         self.mix = mix?.copy() as? AVAudioMix
     }
 
-    func write(to destination: URL) async throws {
+    func write(to destination: URL, progress: @MainActor @Sendable (Double) -> Void) async throws {
         try Task.checkCancellation()
         let reader = try AVAssetReader(asset: composition)
         let output = AVAssetReaderAudioMixOutput(audioTracks: composition.tracks(withMediaType: .audio), audioSettings: [
@@ -54,6 +54,9 @@ struct MP3Export: @unchecked Sendable {
             guard count >= 0 else { throw CocoaError(.fileWriteUnknown) }
             if count > 0 { try file.write(contentsOf: Data(bytes.prefix(Int(count)))) }
         }
+        let totalFrames = composition.duration.seconds * Double(sampleRate)
+        var encodedFrames = 0
+        var lastPercent = -1
         while let buffer = output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             let frames = CMSampleBufferGetNumSamples(buffer)
@@ -69,6 +72,16 @@ struct MP3Export: @unchecked Sendable {
             let capacity = frames * 5 / 4 + 7201
             if bytes.count < capacity { bytes = [UInt8](repeating: 0, count: capacity) }
             try write(lame_encode_buffer_interleaved_ieee_float(encoder, samples, Int32(frames), &bytes, Int32(bytes.count)))
+            encodedFrames += frames
+            if totalFrames.isFinite, totalFrames > 0 {
+                let fraction = min(1, Double(encodedFrames) / totalFrames)
+                // Avoid a main-actor hop for every PCM buffer.
+                let percent = Int(fraction * 100)
+                if percent > lastPercent {
+                    lastPercent = percent
+                    await progress(fraction)
+                }
+            }
         }
         try Task.checkCancellation()
         guard reader.status == .completed else { throw reader.error ?? CocoaError(.fileReadUnknown) }

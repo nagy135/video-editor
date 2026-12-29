@@ -145,7 +145,8 @@ public enum VideoEditorMedia {
     }
 
     public static func export(tracks: [VideoTrack], crop: VideoCrop? = nil, to destination: URL,
-                              sessionReady: (AVAssetExportSession) -> Void = { _ in }) async throws {
+                              sessionReady: (AVAssetExportSession) -> Void = { _ in },
+                              progress: @escaping @MainActor @Sendable (Double) -> Void = { _ in }) async throws {
         var sources = AudioExportSources()
         defer { sources.cleanUp() }
         var prepared = tracks
@@ -154,21 +155,19 @@ public enum VideoEditorMedia {
         }
         let media = try await timeline(tracks: prepared, crop: crop)
         guard let video = media.videoComposition else {
-            return try await MP3Export(media.composition, mix: media.audioMix).write(to: destination)
+            return try await MP3Export(media.composition, mix: media.audioMix).write(to: destination, progress: progress)
         }
         guard let session = AVAssetExportSession(asset: media.composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw CocoaError(.fileWriteUnknown)
         }
         session.videoComposition = video
         session.audioMix = media.audioMix
-        session.audioTimePitchAlgorithm = .varispeed
-        sessionReady(session)
-        try Task.checkCancellation()
-        try await session.export(to: destination, as: .mp4)
+        try await writeVideo(session, to: destination, sessionReady: sessionReady, progress: progress)
     }
 
     public static func export(url: URL, edit: VideoEdit, crop: VideoCrop? = nil, to destination: URL,
-                              sessionReady: (AVAssetExportSession) -> Void = { _ in }) async throws {
+                              sessionReady: (AVAssetExportSession) -> Void = { _ in },
+                              progress: @escaping @MainActor @Sendable (Double) -> Void = { _ in }) async throws {
         var sources = AudioExportSources()
         defer { sources.cleanUp() }
         let source = try await sources.prepare(VideoTrack(url: url, edit: edit))
@@ -185,7 +184,7 @@ public enum VideoEditorMedia {
             audioMix = mix
         }
         guard let track = composition.tracks(withMediaType: .video).first else {
-            return try await MP3Export(composition, mix: audioMix).write(to: destination)
+            return try await MP3Export(composition, mix: audioMix).write(to: destination, progress: progress)
         }
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
             throw CocoaError(.fileWriteUnknown)
@@ -193,9 +192,25 @@ public enum VideoEditorMedia {
         session.videoComposition = try await videoComposition(track: track, duration: composition.duration, crop: crop)
         session.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: edit.outputDuration, preferredTimescale: 60000))
         if let audioMix { session.audioMix = audioMix }
+        try await writeVideo(session, to: destination, sessionReady: sessionReady, progress: progress)
+    }
+
+    private static func writeVideo(_ session: AVAssetExportSession, to destination: URL,
+                                   sessionReady: (AVAssetExportSession) -> Void,
+                                   progress: @escaping @MainActor @Sendable (Double) -> Void) async throws {
         session.audioTimePitchAlgorithm = .varispeed
         sessionReady(session)
         try Task.checkCancellation()
+        let states = session.states(updateInterval: 0.1)
+        let monitor = Task {
+            for await state in states {
+                guard !Task.isCancelled else { return }
+                if case .exporting(let value) = state, !value.isIndeterminate {
+                    progress(value.fractionCompleted)
+                }
+            }
+        }
+        defer { monitor.cancel() }
         try await session.export(to: destination, as: .mp4)
     }
 

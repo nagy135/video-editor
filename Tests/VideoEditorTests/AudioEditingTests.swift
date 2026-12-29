@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 import SwiftUI
 import Testing
 import VideoEditorCore
@@ -124,7 +125,16 @@ struct AudioEditingTests {
         model.pause()
         model.edit.points = [SpeedPoint(time: 0, speed: 2)]
         model.setOutputVolume(0.5)
+        var percentages: [Int] = []
+        let observation = model.$savePhase.sink { phase in
+            if case .encoding(let percent) = phase { percentages.append(percent) }
+        }
         let output = try await model.exportVideo()
+        observation.cancel()
+        #expect(percentages == Set(percentages).sorted())
+        #expect(percentages.contains { (1..<50).contains($0) })
+        #expect(percentages.contains { (90..<100).contains($0) })
+        #expect(model.savePhase == .idle)
         #expect(output.lastPathComponent == "song-edited.mp3")
         try await verifyMP3(output, duration: 2)
         let waveform = try #require(try await AudioWaveform.load(url: output))
@@ -169,7 +179,10 @@ struct AudioEditingTests {
         #expect(mix.audioMix.inputParameters.count == 2)
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("mix-\(UUID()).mp3")
         defer { try? FileManager.default.removeItem(at: output) }
-        try await VideoEditorMedia.export(tracks: model.mediaTracks, to: output) { _ in }
+        var fractions: [Double] = []
+        try await VideoEditorMedia.export(tracks: model.mediaTracks, to: output, progress: { fractions.append($0) })
+        #expect(fractions.contains { $0 > 0 && $0 < 1 })
+        #expect(fractions.last ?? 0 > 0.98)
         try await verifyMP3(output, duration: 5)
         let waveform = try #require(try await AudioWaveform.load(url: output))
         try #require(waveform.peaks.count > 400)

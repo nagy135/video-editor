@@ -52,6 +52,8 @@ Save, Finder export, and clipboard export always create **MP3 files at 192 kbps*
 - Video tracks start muted, with only a small speaker icon to the left of the audio track. Click to unmute, then hover over the icon to reveal a volume slider over the waveform. Moving away hides the slider without reserving timeline space. Click the icon again to mute; unmuting restores the previous level. Changes apply to playback and to saved/exported videos. Multi-track audio changes pause playback so the updated mix is used on the next play. Fully muted video exports contain no audio track. Volume changes share the U undo history.
 - Click **Save…** or press ⌘S to choose a new save location and keep editing. Save renders the current edit to MP4 or MP3 and protects the original recording from being overwritten. Closing an edit without exporting or saving keeps the original file and discards the edit.
 
+During export, the editor dims and shows the percentage reported by the video exporter. For MP3, the percentage tracks encoded audio frames against the edited duration. Preparation and final file handling show a spinner without a percentage. Reusing an existing render skips the encoding step.
+
 Video exports render at 30 fps. Audio follows speed, including pitch changes. Smoothstep interpolation joins speed points without overshoot; duration and export share the same 100 ms source slices with constant-rate coalescing. Video is rendered only when saving or exporting, so size estimation never blocks these actions. Zoom only changes the view.
 
 ## Develop and verify

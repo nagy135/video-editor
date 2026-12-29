@@ -1,11 +1,26 @@
 import AppKit
 import AVFoundation
+import Combine
 import Foundation
 import Testing
 @testable import VideoEditor
 
 @MainActor
 struct ExportActionTests {
+    @Test func progressUsesWholePercentagesAndIgnoresStaleUpdates() {
+        typealias Phase = VideoEditorModel.SavePhase
+        #expect(Phase.preparing.advancing(to: .nan) == .preparing)
+        #expect(Phase.preparing.advancing(to: -1) == .preparing)
+        #expect(Phase.preparing.advancing(to: 0) == .encoding(0))
+        let phase = Phase.preparing.advancing(to: 0.679)
+        #expect(phase == .encoding(67))
+        #expect(phase.advancing(to: 0.5) == phase)
+        #expect(phase.advancing(to: 0.999) == .encoding(99))
+        #expect(phase.advancing(to: 1) == .finalizing)
+        #expect(Phase.finalizing.advancing(to: 0.5) == .finalizing)
+        #expect(Phase.idle.advancing(to: 0.5) == .idle)
+    }
+
     @Test func quickExportPreservesOriginalAndExistingExportsAfterClosing() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -18,8 +33,12 @@ struct ExportActionTests {
         try Data("new export".utf8).write(to: render)
         let model = VideoEditorModel(url: source)
         model.renderedURL = render
+        var phases: [VideoEditorModel.SavePhase] = []
+        let observation = model.$savePhase.sink { phases.append($0) }
+        defer { observation.cancel() }
 
         let exported = try await model.exportVideo()
+        #expect(phases == [.idle, .preparing, .finalizing, .idle])
         model.close()
 
         #expect(exported.lastPathComponent == "clip-edited-2.mp4")
@@ -63,6 +82,7 @@ struct ExportActionTests {
         var opened: URL?
         let success = await model.exportToSizeLimiter { video in
             #expect(model.exporting)
+            #expect(model.savePhase == .finalizing)
             #expect(!model.canSave)
             opened = video
         }

@@ -168,10 +168,25 @@ final class VideoEditorModel: ObservableObject {
     @Published var sizeText = "Loading…"
     @Published var error: String?
     @Published var loading = true
-    private enum SavePhase { case idle, choosingDestination, exporting }
-    @Published private var savePhase: SavePhase = .idle
+    enum SavePhase: Equatable {
+        case idle, choosingDestination, preparing, encoding(Int), finalizing
+
+        func advancing(to fraction: Double) -> Self {
+            guard fraction.isFinite, fraction >= 0 else { return self }
+            let next: Self = fraction >= 1 ? .finalizing : .encoding(Int(fraction * 100))
+            switch self {
+            case .preparing: return next
+            case .encoding(let previous):
+                if case .encoding(let percent) = next, percent <= previous { return self }
+                return next
+            default: return self
+            }
+        }
+    }
+
+    @Published private(set) var savePhase: SavePhase = .idle
     var saving: Bool { savePhase != .idle }
-    var exporting: Bool { savePhase == .exporting }
+    var exporting: Bool { saving && savePhase != .choosingDestination }
     @Published var renderedURL: URL?
     @Published var thumbnails: [NSImage] = []
     @Published var showSpeedCurve = false
@@ -489,21 +504,31 @@ final class VideoEditorModel: ObservableObject {
         }
     }
 
+    private func reportProgress(_ fraction: Double) {
+        guard !closed, !Task.isCancelled else { return }
+        let next = savePhase.advancing(to: fraction)
+        if next != savePhase { savePhase = next }
+    }
+
     private func prepareExport() async throws -> URL {
-        if let renderedURL { return renderedURL }
+        if let renderedURL {
+            savePhase = .finalizing
+            return renderedURL
+        }
         guard !closed, !loading, !outputTracks.isEmpty else { throw CocoaError(.fileReadNoSuchFile) }
         let target = FileManager.default.temporaryDirectory.appendingPathComponent("video-editor-\(UUID().uuidString).\(outputExtension)")
         do {
             let task = Task {
                 if additionalTracks.isEmpty {
-                    try await VideoEditorMedia.export(url: url, edit: edit, crop: crop, to: target)
+                    try await VideoEditorMedia.export(url: url, edit: edit, crop: crop, to: target, progress: reportProgress)
                 } else {
-                    try await VideoEditorMedia.export(tracks: mediaTracks, crop: crop, to: target)
+                    try await VideoEditorMedia.export(tracks: mediaTracks, crop: crop, to: target, progress: reportProgress)
                 }
             }
             exportTask = task
             try await task.value
             guard !closed else { throw CancellationError() }
+            savePhase = .finalizing
             let attributes = try FileManager.default.attributesOfItem(atPath: target.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
@@ -736,13 +761,21 @@ final class VideoEditorModel: ObservableObject {
     /// Keep quick exports beside the original; closing the editor deletes its render cache.
     func exportVideo() async throws -> URL {
         guard !closed, !saving else { throw CocoaError(.fileReadNoSuchFile) }
-        savePhase = .exporting
+        savePhase = .preparing
         defer { savePhase = .idle }
         return try await writeQuickExport()
     }
 
     private func writeQuickExport() async throws -> URL {
         let renderedURL = try await prepareExport()
+        let destination = try await Self.copyExport(renderedURL, beside: url)
+        // Closing during the copy must not trigger a late clipboard or app handoff.
+        guard !closed else { throw CancellationError() }
+        return destination
+    }
+
+    // Keep the finalizing spinner responsive even on slow destination volumes.
+    private nonisolated static func copyExport(_ renderedURL: URL, beside url: URL) async throws -> URL {
         let directory = url.deletingLastPathComponent()
         let name = url.deletingPathExtension().lastPathComponent + "-edited"
         var suffix = 1
@@ -773,7 +806,7 @@ final class VideoEditorModel: ObservableObject {
     func exportToSizeLimiter(open: (URL) async throws -> Void) async -> Bool {
         guard canSave, !audioOnlyOutput else { return false }
         pause()
-        savePhase = .exporting
+        savePhase = .preparing
         defer { savePhase = .idle }
         let destination: URL
         do {
@@ -809,6 +842,12 @@ final class VideoEditorModel: ObservableObject {
         }
     }
 
+    private nonisolated static func saveRender(_ renderedURL: URL, to destination: URL) async throws {
+        // Atomic replacement after NSSavePanel confirms any overwrite.
+        let data = try Data(contentsOf: renderedURL, options: .mappedIfSafe)
+        try data.write(to: destination, options: .atomic)
+    }
+
     func save() {
         guard canSave else { return }
         pause()
@@ -826,14 +865,12 @@ final class VideoEditorModel: ObservableObject {
                 self.savePhase = .idle
                 return
             }
-            self.savePhase = .exporting
+            self.savePhase = .preparing
             Task { @MainActor in
                 defer { self.savePhase = .idle }
                 do {
                     let renderedURL = try await self.prepareExport()
-                    // Atomic replacement after NSSavePanel confirms any overwrite.
-                    let data = try Data(contentsOf: renderedURL, options: .mappedIfSafe)
-                    try data.write(to: destination, options: .atomic)
+                    try await Self.saveRender(renderedURL, to: destination)
                 } catch { self.error = "Could not save the edit: \(error.localizedDescription)" }
             }
         }
@@ -922,17 +959,7 @@ struct VideoEditorView: View {
             if model.exporting {
                 ZStack {
                     Color.black.opacity(0.55).ignoresSafeArea()
-                    ProgressView("Exporting…")
-                        .controlSize(.large)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .tint(.white)
-                        .environment(\.colorScheme, .dark)
-                        .frame(width: 144, height: 116)
-                        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 20))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.15))
-                        }
+                    ExportIndicator(phase: model.savePhase)
                 }
             }
         }

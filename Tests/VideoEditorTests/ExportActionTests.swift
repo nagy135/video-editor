@@ -57,14 +57,17 @@ struct ExportActionTests {
 
         let failed = await model.exportToSizeLimiter { _ in throw CocoaError(.fileNoSuchFile) }
         #expect(!failed)
+        #expect(!model.exporting)
         #expect(model.error?.contains("My clip-edited.mp4") == true)
         #expect(model.canSave)
         var opened: URL?
         let success = await model.exportToSizeLimiter { video in
+            #expect(model.exporting)
             #expect(!model.canSave)
             opened = video
         }
         #expect(success)
+        #expect(!model.exporting)
         model.close()
         let video = try #require(opened)
         #expect(video.lastPathComponent == "My clip-edited-2.mp4")
@@ -102,6 +105,7 @@ struct ExportActionTests {
 
         #expect(await !model.copyExport(to: pasteboard))
         #expect(model.error != nil)
+        #expect(!model.exporting)
         #expect(pasteboard.string(forType: .string) == "keep me")
     }
     @Test(.enabled(if: ProcessInfo.processInfo.environment["VIDEO_EDITOR_TEST_FIXTURE"] != nil))

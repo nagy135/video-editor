@@ -168,7 +168,10 @@ final class VideoEditorModel: ObservableObject {
     @Published var sizeText = "Loading…"
     @Published var error: String?
     @Published var loading = true
-    @Published var saving = false
+    private enum SavePhase { case idle, choosingDestination, exporting }
+    @Published private var savePhase: SavePhase = .idle
+    var saving: Bool { savePhase != .idle }
+    var exporting: Bool { savePhase == .exporting }
     @Published var renderedURL: URL?
     @Published var thumbnails: [NSImage] = []
     @Published var showSpeedCurve = false
@@ -733,8 +736,12 @@ final class VideoEditorModel: ObservableObject {
     /// Keep quick exports beside the original; closing the editor deletes its render cache.
     func exportVideo() async throws -> URL {
         guard !closed, !saving else { throw CocoaError(.fileReadNoSuchFile) }
-        saving = true
-        defer { saving = false }
+        savePhase = .exporting
+        defer { savePhase = .idle }
+        return try await writeQuickExport()
+    }
+
+    private func writeQuickExport() async throws -> URL {
         let renderedURL = try await prepareExport()
         let directory = url.deletingLastPathComponent()
         let name = url.deletingPathExtension().lastPathComponent + "-edited"
@@ -766,16 +773,16 @@ final class VideoEditorModel: ObservableObject {
     func exportToSizeLimiter(open: (URL) async throws -> Void) async -> Bool {
         guard canSave, !audioOnlyOutput else { return false }
         pause()
+        savePhase = .exporting
+        defer { savePhase = .idle }
         let destination: URL
         do {
-            destination = try await exportVideo()
+            destination = try await writeQuickExport()
         } catch {
             self.error = "Could not export the edit: \(error.localizedDescription)"
             return false
         }
 
-        saving = true
-        defer { saving = false }
         do {
             try await open(destination)
             return !closed
@@ -810,17 +817,18 @@ final class VideoEditorModel: ObservableObject {
         panel.directoryURL = url.deletingLastPathComponent()
         panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-edited.\(outputExtension)"
         panel.canCreateDirectories = true
-        saving = true
+        savePhase = .choosingDestination
         panel.begin { [weak self] response in
             guard let self else { return }
-            guard response == .OK, let destination = panel.url else { self.saving = false; return }
+            guard response == .OK, let destination = panel.url else { self.savePhase = .idle; return }
             guard !self.tracks.contains(where: { destination.standardizedFileURL == $0.url.standardizedFileURL }) else {
                 self.error = "Choose a different name to keep your original recordings."
-                self.saving = false
+                self.savePhase = .idle
                 return
             }
+            self.savePhase = .exporting
             Task { @MainActor in
-                defer { self.saving = false }
+                defer { self.savePhase = .idle }
                 do {
                     let renderedURL = try await self.prepareExport()
                     // Atomic replacement after NSSavePanel confirms any overwrite.
@@ -906,7 +914,28 @@ struct VideoEditorView: View {
                 }
             }
         }
-        .onExitCommand { if model.cropEditing { model.toggleCropEditing() } }
+        .onExitCommand { if model.cropEditing && !model.saving { model.toggleCropEditing() } }
+        .disabled(model.saving)
+        .allowsHitTesting(!model.saving)
+        .accessibilityHidden(model.exporting)
+        .overlay {
+            if model.exporting {
+                ZStack {
+                    Color.black.opacity(0.55).ignoresSafeArea()
+                    ProgressView("Exporting…")
+                        .controlSize(.large)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .tint(.white)
+                        .environment(\.colorScheme, .dark)
+                        .frame(width: 144, height: 116)
+                        .background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 20))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.15))
+                        }
+                }
+            }
+        }
     }
 
     private func trackList(rowHeight: CGFloat) -> some View {
@@ -928,8 +957,7 @@ struct VideoEditorView: View {
                         Text("\(Self.time(model.position)) / \(Self.time(model.outputDuration))")
                             .monospacedDigit()
                         Spacer()
-                        Text(model.saving ? "Exporting…" : model.sizeText).monospacedDigit()
-
+                        Text(model.sizeText).monospacedDigit()
                     }
                     HStack(spacing: 10) {
                         Button(action: model.playFromStart) {
@@ -1040,7 +1068,7 @@ struct VideoEditorView: View {
                     Button {
                         Task { if await model.revealExport() { onFinish() } }
                     } label: {
-                        Image(systemName: "folder")
+                        Image(systemName: "folder").frame(width: 15, height: 15)
                     }
                     .accessibilityLabel("Show export in Finder and close")
                     .modifier(EditorClickCursor())
@@ -1053,7 +1081,7 @@ struct VideoEditorView: View {
                                 .renderingMode(.original)
                                 .resizable()
                                 .scaledToFit()
-                                .frame(width: 20, height: 20)
+                                .frame(width: 15, height: 15)
                         }
                         .accessibilityLabel("Export to Video Size Limiter and close")
                         .modifier(EditorClickCursor())
@@ -1062,7 +1090,7 @@ struct VideoEditorView: View {
                     Button {
                         Task { if await model.copyExport() { onFinish() } }
                     } label: {
-                        Image(systemName: "doc.on.clipboard")
+                        Image(systemName: "doc.on.clipboard").frame(width: 15, height: 15)
                     }
                     .accessibilityLabel("Copy exported file and close")
                     .buttonStyle(.borderedProminent)
